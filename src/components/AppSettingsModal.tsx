@@ -62,13 +62,14 @@ type SettingsProps = {
   historyInterval: number, onHistoryInterval: (n: number) => void,
   hideTitleBar: boolean, onHideTitleBar: (on: boolean) => void,
   gpuDrawing: 'auto' | 'on' | 'off', onGpuDrawing: (v: 'auto' | 'on' | 'off') => void,
+  tabCloseButton: 'show' | 'hover' | 'hide', onTabCloseButton: (v: 'show' | 'hover' | 'hide') => void,
 };
 
 // The desktop app on Linux: the only place the title-bar choice means anything.
 const LINUX_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
 
-export default function AppSettingsModal({ onClose, initialTab, initialSearch, onDictionaryChange, theme, onTheme, fontSize, onFontSize, textDirection, onTextDirection, compileDelay, onCompileDelay, historyInterval, onHistoryInterval, hideTitleBar, onHideTitleBar, gpuDrawing, onGpuDrawing }: SettingsProps) {
+export default function AppSettingsModal({ onClose, initialTab, initialSearch, onDictionaryChange, theme, onTheme, fontSize, onFontSize, textDirection, onTextDirection, compileDelay, onCompileDelay, historyInterval, onHistoryInterval, hideTitleBar, onHideTitleBar, gpuDrawing, onGpuDrawing, tabCloseButton, onTabCloseButton }: SettingsProps) {
   const saveKeys = keys('⌘S');
   const [activeTab, setActiveTab] = useState<'general' | 'spelling' | 'interpreters' | 'git' | 'cloud'>(initialTab || 'general');
   const [tools, setTools] = useState<Tools | null>(null);
@@ -354,6 +355,18 @@ export default function AppSettingsModal({ onClose, initialTab, initialSearch, o
                     {saveKeys} always keeps a version you can go back to from the clock button at the top right (Version history).
                     The timed choices also keep one on that schedule, for any file that changed since the last.
                     The newest 40 versions of each file are kept, and they survive closing Hilbert.
+                  </span>
+                </label>
+                <label style={labelStyle}>
+                  Close button on tabs
+                  <select style={inputStyle} value={tabCloseButton} onChange={e => onTabCloseButton(e.target.value as 'show' | 'hover' | 'hide')}>
+                    <option value="show">Always</option>
+                    <option value="hover">On the active tab and under the pointer</option>
+                    <option value="hide">Never</option>
+                  </select>
+                  <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                    A middle click closes a tab in any case, and right-clicking a tab offers Close, Close Others and Pin Tab.
+                    Pinned tabs stay at the left and have no close button.
                   </span>
                 </label>
                 {LINUX_APP && (

@@ -2339,6 +2339,80 @@ fn search_walk(dir: &Path, ws: &Path, q: &str, out: &mut Vec<Value>) {
     }
 }
 
+// Issue #56: the lines of every .typ file in the project that may hold a tagged
+// comment (`// TODO: …`). The window decides which really are; this only keeps
+// lines where `//` is followed, after spaces, by a capital letter, so the answer
+// stays small. Separate checkouts and bulk folders are skipped as in the tree.
+async fn workspace_comment_lines(State(st): St) -> Response {
+    let ws = st.ws();
+    let results = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<Value> = Vec::new();
+        let mut budget: usize = 20000;
+        comment_walk(&ws, &ws, 0, &mut budget, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Json(results).into_response()
+}
+
+fn may_hold_tag(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(i) = rest.find("//") {
+        let after = rest[i + 2..].trim_start_matches('/').trim_start_matches([' ', '\t']);
+        if after.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return true;
+        }
+        rest = &rest[i + 2..];
+    }
+    false
+}
+
+fn comment_walk(dir: &Path, ws: &Path, depth: usize, budget: &mut usize, out: &mut Vec<Value>) {
+    if depth > TREE_MAX_DEPTH || *budget == 0 || out.len() >= 2000 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if *budget == 0 || out.len() >= 2000 {
+            break;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_hidden_source_entry(&name) || entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
+        let full = entry.path();
+        let Ok(meta) = fs::metadata(&full) else { continue };
+        if meta.is_dir() {
+            if !is_bulk_dir(&name) && !is_separate_project(&full) {
+                comment_walk(&full, ws, depth + 1, budget, out);
+            }
+            continue;
+        }
+        if !name.to_lowercase().ends_with(".typ") || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&full) else { continue };
+        if !content.contains("//") {
+            continue;
+        }
+        let lines: Vec<Value> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| may_hold_tag(line))
+            .take(1000)
+            .map(|(i, line)| json!({ "lineNum": i + 1, "text": line }))
+            .collect();
+        if !lines.is_empty() {
+            let rel = full.strip_prefix(ws).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            out.push(json!({ "path": rel, "lines": lines }));
+        }
+    }
+}
+
 // Preview bytes are deliberately smaller than the workspace upload limit. The
 // file stays on disk and can still be edited/downloaded externally; only the
 // disposable in-memory browser preview is refused.
@@ -8944,6 +9018,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/collab/info", get(collab_server_info))
         .route("/hosted/info", get(hosted_info))
         .route("/workspace/search", get(workspace_search))
+        .route("/workspace/comment-lines", get(workspace_comment_lines))
         .route("/workspace/math-locations", get(workspace_math_locations))
         .route("/workspace/raw", get(workspace_raw))
         .route("/workspace/compress", post(workspace_compress))

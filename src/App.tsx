@@ -7,6 +7,9 @@ import type { WhiteboardCommands } from './ExcalidrawEditor';
 import { keys } from './keys';
 import { THEMES, DEFAULT_THEME, isThemeId, themeInfo, themeAttribute, nextTheme, type ThemeId } from './themes';
 import { BIDI_MARKS, HAS_RTL, INVISIBLE, INVISIBLE_ALL, blockAfter, invisibleName, isolateMarks, isTextDirection, lineDirection, segmentLine, type OpenBlock, type TextDirection } from './textDirection';
+import { attachFoldMemory } from './foldMemory';
+import { attachTaggedCommentDecorations } from './taggedComments';
+import { foldsFor, pinnedPaths, renameInViews, sanitizeViews, setFolds, setPinnedPaths, type ProjectViews } from './projectViews';
 import { allInterpreters, applyInterpreters, applyPlotFormat, embeddableInTypst, getInterpreter, getPlotFormat, PREFS_CHANGED } from './prefs';
 import Editor, { useMonaco } from '@monaco-editor/react';
 import { setupTypstLanguage, setWorkspaceImages } from './typstMonaco';
@@ -46,6 +49,8 @@ import type { RecoveryConflict } from './components/RecoveryDraftModal';
 import PdfPreview from './components/PdfPreview';
 // Loaded on demand: pulls in all of three.js, which nothing else needs.
 const Plot3DStudio = lazy(() => import('./components/Plot3DStudio'));
+const PlainTextView = lazy(() => import('./components/PlainTextView'));
+const TaggedCommentsList = lazy(() => import('./components/TaggedCommentsList'));
 const PlotStudio = lazy(() => import('./components/PlotStudio'));
 const FeynmanBuilder = lazy(() => import('./components/FeynmanBuilder'));
 const EquationGallery = lazy(() => import('./components/EquationGallery'));
@@ -161,10 +166,11 @@ function replaceNode(nodes: FileNode[], path: string, update: (node: FileNode) =
 // render a beat after the keystroke that caused it, so while someone types fast
 // the content on a committed tab can already be one or two keystrokes behind
 // what the buffer holds. Writing that back would undo what they just typed.
-type Tab = { path: string; content: string; isDirty: boolean; diskHash?: string; binaryRevision?: number; editorVersion?: number };
+type Tab = { path: string; content: string; isDirty: boolean; diskHash?: string; binaryRevision?: number; editorVersion?: number; pinned?: boolean };
 const IMG_EXT = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp'];
 
 // The panels the View menu and the status bar can show and hide.
+type TabCloseButton = 'show' | 'hover' | 'hide';
 type PanelKey = 'tree' | 'outline' | 'problems' | 'editor' | 'preview';
 type PanelState = Record<PanelKey, boolean>;
 const DEFAULT_PANELS: PanelState = { tree: true, outline: true, problems: true, editor: true, preview: true };
@@ -548,6 +554,8 @@ type SessionState = {
   mainFile?: string | null;
   treeScrollTop?: number;
   pdfView?: PdfViewState;
+  // Pinned tabs and folded sections, per project (issues #54, #55).
+  views?: ProjectViews;
 };
 
 // Where a word stands among its own repeats in the file. A document that says
@@ -674,6 +682,9 @@ export default function App() {
   const [errorsCompiledFrom, setErrorsCompiledFrom] = useState<Record<string, string>>({});
   const [hideTitleBar, setHideTitleBar] = useState(false);
   const [gpuDrawing, setGpuDrawing] = useState<'auto' | 'on' | 'off'>('auto');
+  // Issue #53: the × on each tab, always, only on hover and the active tab, or never
+  // (the middle button and the tab menu still close tabs).
+  const [tabCloseButton, setTabCloseButton] = useState<TabCloseButton>('show');
   const [compileDelay, setCompileDelay] = useState<number>(() => {
     const saved = Number(localStorage.getItem('compile_delay'));
     // Move former defaults to the faster value once. After migration, every
@@ -816,6 +827,37 @@ export default function App() {
     window.addEventListener('pagehide', flush);
     return () => window.removeEventListener('pagehide', flush);
   }, [saveSessionNow]);
+  // Pinned tabs and folded sections belong to the project they were made in
+  // (issues #54, #55). The recovery key names the project, for a folder on disk
+  // and for a browser-imported one alike.
+  const viewKey = useCallback(() => workspaceRecoveryKeyRef.current || 'default', []);
+  const projectViews = useCallback(() => (sessionRef.current.views ??= {}), []);
+  // Pinned tabs sit at the left, keeping their order among themselves.
+  const orderPinned = (list: Tab[]): Tab[] => {
+    if (!list.some(t => t.pinned)) return list;
+    return [...list.filter(t => t.pinned), ...list.filter(t => !t.pinned)];
+  };
+  // Saved only when the writer pins, unpins, closes or renames a pinned tab, never
+  // from the tab list as such: while a project is being switched that list is
+  // briefly empty, and saving it then would unpin everything in the new project.
+  const savePins = (list: Tab[]) => {
+    setPinnedPaths(projectViews(), viewKey(), list.filter(t => t.pinned).map(t => t.path));
+    scheduleSaveSession();
+  };
+  // Mark the tabs this project has pinned, in the order they were pinned.
+  const markPinned = (list: Tab[]): Tab[] => {
+    const pins = pinnedPaths(projectViews(), viewKey());
+    if (!pins.length) return list;
+    const rank = new Map(pins.map((p, i) => [p, i]));
+    const marked = list.map(t => (rank.has(t.path) && !t.pinned ? { ...t, pinned: true } : t));
+    const pinned = marked.filter(t => t.pinned).sort((a, b) => (rank.get(a.path) ?? 1e9) - (rank.get(b.path) ?? 1e9));
+    return [...pinned, ...marked.filter(t => !t.pinned)];
+  };
+  const moveViews = (from: string, to: string) => {
+    renameInViews(projectViews(), viewKey(), from, to);
+    scheduleSaveSession();
+  };
+
   // Track the open tabs / active tab / workspace so the next launch can restore them.
   useEffect(() => {
     // Startup restores the backend session asynchronously. Saving the initial
@@ -928,6 +970,28 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<'general' | 'spelling'>('general');
   const [settingsSearch, setSettingsSearch] = useState('');
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
+  // The section under the file tree shows the File Outline or the tagged Comments (issue #56).
+  const [outlineMode, setOutlineMode] = useState<'outline' | 'comments'>(() => {
+    try { return localStorage.getItem('hilbert.outlineMode') === 'comments' ? 'comments' : 'outline'; } catch { return 'outline'; }
+  });
+  const chooseOutlineMode = (mode: 'outline' | 'comments') => {
+    setOutlineMode(mode);
+    try { localStorage.setItem('hilbert.outlineMode', mode); } catch { /* only a convenience */ }
+  };
+  const taggedDecorationsRef = useRef<{ refresh(): void } | null>(null);
+  // Issue #57: the open file as plain text, for Grammarly and other writing tools.
+  const [plainText, setPlainText] = useState(() => {
+    try { return localStorage.getItem('hilbert.plainTextView') === 'on'; } catch { return false; }
+  });
+  const togglePlainText = (on?: boolean) => setPlainText(prev => {
+    const next = on ?? !prev;
+    try { localStorage.setItem('hilbert.plainTextView', next ? 'on' : 'off'); } catch { /* only a convenience */ }
+    if (!next) setTimeout(() => editorRef.current?.focus(), 0);
+    return next;
+  });
+  // Bumped when the editor switches documents, so the plain text view finds the new one.
+  const [modelTick, setModelTick] = useState(0);
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number, y: number, node?: FileNode, type: 'file' | 'folder' | 'empty' } | null>(null);
   const [editorMenu, setEditorMenu] = useState<{ x: number, y: number, path?: { link: TypstPathLink, fromFile: string, exists?: boolean } } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
@@ -1705,6 +1769,7 @@ export default function App() {
         if (HISTORY_INTERVALS.includes(saved.historyInterval)) setHistoryInterval(saved.historyInterval);
         if (typeof saved.linuxHideTitleBar === 'boolean') setHideTitleBar(saved.linuxHideTitleBar);
         if (['auto', 'on', 'off'].includes(saved.linuxGpuDrawing)) setGpuDrawing(saved.linuxGpuDrawing);
+        if (['show', 'hover', 'hide'].includes(saved.tabCloseButton)) setTabCloseButton(saved.tabCloseButton);
         if (saved.panels && typeof saved.panels === 'object') setPanels(p => ({ ...p, ...saved.panels }));
         // Sizes are clamped on the way back in as well as while dragging: a file
         // written by a bigger screen shouldn't be able to push the preview off
@@ -1759,10 +1824,11 @@ export default function App() {
           ...(IS_NATIVE_APP ? { toolbarHidden: hiddenToolbarTools } : {}),
           linuxHideTitleBar: hideTitleBar,
           linuxGpuDrawing: gpuDrawing,
+          tabCloseButton,
         }),
       }).catch(() => {});
     }, 400);
-  }, [settingsLoaded, prefsRevision, editorFontSize, editorTextDir, theme, compileDelay, historyInterval, panels, sidebarWidth, editorWidth, treeHeight, problemsHeight, hiddenToolbarTools, hideTitleBar, gpuDrawing]);
+  }, [settingsLoaded, prefsRevision, editorFontSize, editorTextDir, theme, compileDelay, historyInterval, panels, sidebarWidth, editorWidth, treeHeight, problemsHeight, hiddenToolbarTools, hideTitleBar, gpuDrawing, tabCloseButton]);
 
   // Interpreter choices are made in two different dialogs and land in
   // localStorage rather than in this component's state, so nothing above would
@@ -3059,6 +3125,9 @@ export default function App() {
   const openTicketRef = useRef(0);
   const projectGenerationRef = useRef(0);
 
+  // The live tab list, not this render's: the file tree is memoised and calls an
+  // older copy of this function, whose `tabs` could still hold a tab closed since,
+  // and then the file was made active without being opened ("No file selected").
   const openFile = async (path: string) => {
     const ticket = ++openTicketRef.current;
     const generation = projectGenerationRef.current;
@@ -3066,17 +3135,17 @@ export default function App() {
     // Images and PDFs are binary: open them as a preview tab rather than reading
     // their bytes as text, which would fill the editor with garbage.
     if (IMG_EXT.includes(ext) || ext === 'pdf') {
-      if (!tabs.find(t => t.path === path)) {
-        setTabs(prev => [...prev, { path, content: '', isDirty: false }]);
+      if (!tabsRef.current.find(t => t.path === path)) {
+        setTabs(prev => prev.some(t => t.path === path) ? prev : markPinned([...prev, { path, content: '', isDirty: false }]));
       }
     } else {
-      if (!tabs.find(t => t.path === path)) {
+      if (!tabsRef.current.find(t => t.path === path)) {
         try {
           const state = await readFileState(path);
           if (projectGenerationRef.current !== generation) return;
-          setTabs(prev => prev.some(t => t.path === path) ? prev : [...prev, {
+          setTabs(prev => prev.some(t => t.path === path) ? prev : markPinned([...prev, {
             path, content: state.content, isDirty: false, diskHash: state.hash,
-          }]);
+          }]));
         } catch (e) {}
       }
     }
@@ -3086,23 +3155,41 @@ export default function App() {
   };
   openFileRef.current = openFile;
 
-  const closeTab = (e: React.MouseEvent, path: string) => {
-    e.stopPropagation();
-    modelLastUsedRef.current.delete(path);
-    // Dispose the Monaco model for this file. @monaco-editor/react keeps every
-    // model it creates in Monaco's global registry, so without this each
-    // opened-then-closed file leaves a model holding the whole document behind —
-    // a slow leak over a long editing session.
-    if (monaco) {
-      const model = monaco.editor.getModels().find(m => m.uri.path.replace(/^\//, '') === path);
-      try { model?.dispose(); } catch {}
+  // Close several tabs at once (the tab menu's Close Others / to the Right). One
+  // update, so the tab that becomes active is one that is still open.
+  const closeTabs = (paths: string[], keepActive?: string) => {
+    if (!paths.length) return;
+    const gone = new Set(paths);
+    if (tabsRef.current.some(t => gone.has(t.path) && t.pinned)) savePins(tabsRef.current.filter(t => !gone.has(t.path)));
+    for (const path of paths) {
+      modelLastUsedRef.current.delete(path);
+      // Dispose the Monaco model for this file. @monaco-editor/react keeps every
+      // model it creates in Monaco's global registry, so without this each
+      // opened-then-closed file leaves a model holding the whole document behind —
+      // a slow leak over a long editing session.
+      if (monaco) {
+        const model = monaco.editor.getModels().find(m => m.uri.path.replace(/^\//, '') === path);
+        try { model?.dispose(); } catch {}
+      }
     }
     setTabs(prev => {
-      const newTabs = prev.filter(t => t.path !== path);
-      if (activeTabPath === path && newTabs.length > 0) setActiveTabPath(newTabs[newTabs.length - 1].path);
+      const newTabs = prev.filter(t => !gone.has(t.path));
+      if (keepActive && newTabs.some(t => t.path === keepActive)) setActiveTabPath(keepActive);
+      else if (gone.has(activeTabPath) && newTabs.length > 0) setActiveTabPath(newTabs[newTabs.length - 1].path);
       else if (newTabs.length === 0) setActiveTabPath('');
       return newTabs;
     });
+  };
+  const closeTab = (e: React.MouseEvent | null, path: string) => {
+    e?.stopPropagation();
+    closeTabs([path]);
+  };
+  // Issue #54: pin or unpin from the tab's right-click menu. Pinning moves the tab
+  // to the end of the pinned group at the left; unpinning puts it just after it.
+  const togglePin = (path: string) => {
+    const next = orderPinned(tabsRef.current.map(t => (t.path === path ? { ...t, pinned: !t.pinned } : t)));
+    setTabs(next);
+    savePins(next);
   };
 
   const createNewFile = (basePath?: string | React.MouseEvent) => {
@@ -3408,6 +3495,7 @@ export default function App() {
           });
           if (res.ok) {
             await mirrorLocalRename(p, newPath);
+            moveViews(p, newPath);
             successCount++;
             setTabs(prev => prev.map(t => {
               if (t.path === p) return { ...t, path: newPath };
@@ -3476,6 +3564,7 @@ export default function App() {
       });
       if (!res.ok) throw new Error('Rename failed');
       await mirrorLocalRename(node.path, newPath);
+      moveViews(node.path, newPath);
       if (node.type === 'file') {
         setTabs(prev => prev.map(t => t.path === node.path ? { ...t, path: newPath } : t));
         if (activeTabPath === node.path) setActiveTabPath(newPath);
@@ -3810,11 +3899,23 @@ export default function App() {
     monaco?.editor.getModels().forEach(m => m.dispose());
     // Open a starter file directly (don't route through openFile, whose closure
     // still holds the pre-switch tab list).
+    // The project's pinned tabs come back with it (issue #54).
+    const generation = projectGenerationRef.current;
     const first = findFirstTyp(tree);
-    if (first) {
-      const r = await fetch(`${API}/workspace/file?path=${encodeURIComponent(first)}`);
-      if (r.ok) { const content = await r.text(); setTabs([{ path: first, content, isDirty: false }]); setActiveTabPath(first); }
+    const wanted = [...pinnedPaths(projectViews(), viewKey())];
+    if (first && !wanted.includes(first)) wanted.push(first);
+    const opened: Tab[] = [];
+    for (const path of wanted) {
+      const ext = (path.split('.').pop() || '').toLowerCase();
+      if (IMG_EXT.includes(ext) || ext === 'pdf') { opened.push({ path, content: '', isDirty: false }); continue; }
+      try {
+        const r = await fetch(`${API}/workspace/file?path=${encodeURIComponent(path)}`);
+        if (r.ok) opened.push({ path, content: await r.text(), isDirty: false });
+      } catch { /* a pinned file that is gone stays closed */ }
     }
+    if (projectGenerationRef.current !== generation || !opened.length) return;
+    setTabs(markPinned(opened));
+    setActiveTabPath(first && opened.some(t => t.path === first) ? first : opened[0].path);
   };
 
   // Reopen the tabs saved in the last session, restoring the active tab and cursor.
@@ -3834,7 +3935,7 @@ export default function App() {
     // The reads take time, and a file opened from outside meanwhile wins.
     if (startupRestoredRef.current.overtaken) return true;
     if (!loaded.length) return false;
-    setTabs(loaded);
+    setTabs(markPinned(loaded));
     const active = loaded.find(t => t.path === sess.activePath) ? sess.activePath : loaded[loaded.length - 1].path;
     setActiveTabPath(active);
     if (sess.cursor) pendingCursorRef.current = { path: active, line: sess.cursor.line, column: sess.cursor.column, scrollTop: sess.scrollTop };
@@ -3885,6 +3986,7 @@ export default function App() {
     // Before the tabs, and whether or not any of them can be reopened: the fold
     // state and the chosen main file belong to the project, not to the tabs.
     if (sess) {
+      sessionRef.current.views = sanitizeViews(sess.views);
       // Copy only validated view fields into the live object that later session
       // writes replace. Without this, the first cursor/tab save after startup
       // drops PDF/tree positions before those panes have mounted to report them.
@@ -7381,6 +7483,7 @@ ${byline ? `
     }] : []),
     ...(collab ? [{ category: 'Collaborate', title: 'Leave the shared project', run: stopCollab }] : []),
     { category: 'View', title: 'Toggle Sidebar', run: toggleSidebar },
+    { category: 'View', title: 'Plain Text View (for Grammarly and other writing tools)', run: () => togglePlainText() },
     ...(Object.keys(PANEL_LABELS) as PanelKey[]).map(key => ({
       category: 'View', title: `Show / Hide ${PANEL_LABELS[key]}`, run: () => togglePanel(key),
     })),
@@ -7475,7 +7578,7 @@ ${byline ? `
   ];
 
   return (
-    <div className="app-container" onClick={() => { setActiveMenu(null); setColorPopAt(null); setHighlightPopAt(null); setFontSizePopAt(null); setContextMenu(null); setEditorMenu(null); }} onContextMenu={() => { setActiveMenu(null); setColorPopAt(null); setHighlightPopAt(null); setFontSizePopAt(null); setContextMenu(null); setEditorMenu(null); }}>
+    <div className="app-container" onClick={() => { setActiveMenu(null); setColorPopAt(null); setHighlightPopAt(null); setFontSizePopAt(null); setContextMenu(null); setEditorMenu(null); setTabMenu(null); }} onContextMenu={() => { setActiveMenu(null); setColorPopAt(null); setHighlightPopAt(null); setFontSizePopAt(null); setContextMenu(null); setEditorMenu(null); setTabMenu(null); }}>
       <Toaster />
       {externalConflict && (
         <ExternalChangeModal
@@ -7607,6 +7710,10 @@ ${byline ? `
                   <div className="dropdown-divider"></div>
                   <div className="dropdown-item" onClick={toggleSidebar}>
                     <span className="dropdown-check">{sidebarVisible ? '✓' : ''}</span>Sidebar
+                  </div>
+                  <div className="dropdown-item" onClick={() => { togglePlainText(); setActiveMenu(null); }}
+                    title="The open file as an ordinary text box, which Grammarly and other writing tools can read and correct">
+                    <span className="dropdown-check">{plainText ? '✓' : ''}</span>Plain Text View (for Grammarly)
                   </div>
                   <div className="dropdown-item" onClick={() => { setPanels(DEFAULT_PANELS); setSidebarOpen(true); setActiveMenu(null); }}>
                     <span className="dropdown-check"></span>Show Everything
@@ -8123,9 +8230,33 @@ ${byline ? `
 
               {panels.outline && (
               <div className="sidebar-section" style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 80 }}>
-                <div className="sidebar-header" style={{ padding: '6px 14px', background: 'var(--panel-bg)', fontSize: '0.68rem', fontWeight: 600, letterSpacing: '0.07em', textTransform: 'uppercase', color: 'var(--text-muted)', opacity: 0.75 }}>
-                  File Outline
+                <div className="sidebar-header" style={{ padding: '6px 14px', background: 'var(--panel-bg)', fontSize: '0.68rem', fontWeight: 600, letterSpacing: '0.07em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
+                  <div className="outline-tabs">
+                    <button className={outlineMode === 'outline' ? 'active' : ''} onClick={() => chooseOutlineMode('outline')}>File Outline</button>
+                    <button className={outlineMode === 'comments' ? 'active' : ''} onClick={() => chooseOutlineMode('comments')}
+                      title="Tagged comments such as // TODO: and // NOTE (name, date):">Comments</button>
+                  </div>
                 </div>
+                {outlineMode === 'comments' ? (
+                <div className="outline-list" style={{ flex: 1, overflowY: 'auto', padding: '10px' }}>
+                  <Suspense fallback={null}>
+                    <TaggedCommentsList
+                      activePath={activeTabPath}
+                      openTabs={tabs}
+                      onTagsChanged={() => taggedDecorationsRef.current?.refresh()}
+                      onJump={(path, line, column) => {
+                        if (path === activeTabPath && editorRef.current) {
+                          editorRef.current.revealLineInCenter(line);
+                          editorRef.current.setPosition({ lineNumber: line, column });
+                          editorRef.current.focus();
+                          return;
+                        }
+                        void openFileRef.current(path).then(() => flashWhenFileReady(path, line, column, 0));
+                      }}
+                    />
+                  </Suspense>
+                </div>
+                ) : (
                 <div className="outline-list" style={{ flex: 1, overflowY: 'auto', padding: '10px' }}>
                   {outline.length === 0 && (
                     <div style={{ color: 'var(--text-muted)', fontSize: '12px', textAlign: 'center', marginTop: '20px' }}>No headings found.</div>
@@ -8178,6 +8309,7 @@ ${byline ? `
                     );
                   })}
                 </div>
+                )}
               </div>
               )}
 
@@ -8259,11 +8391,30 @@ ${byline ? `
           flexDirection: 'column',
           order: mirrored ? 3 : 0,
         }}>
-          <div className="tabs" ref={tabStripRef}>
+          <div className={`tabs close-${tabCloseButton}`} ref={tabStripRef}>
             {tabs.map(tab => (
-              <div key={tab.path} className={`tab ${activeTabPath === tab.path ? 'active' : ''}`} onClick={() => setActiveTabPath(tab.path)}>
-                {tab.path} {tab.isDirty && '*'}
-                <button className="tab-close" onClick={(e) => closeTab(e, tab.path)}>×</button>
+              <div
+                key={tab.path}
+                className={`tab ${activeTabPath === tab.path ? 'active' : ''} ${tab.pinned ? 'pinned' : ''}`}
+                title={tab.pinned ? `${tab.path} (pinned)` : undefined}
+                onClick={() => setActiveTabPath(tab.path)}
+                // Issue #53: the middle button closes a tab, as in browsers and VS Code. Holding it
+                // down would otherwise start autoscroll on Windows and Linux. A pinned tab stays.
+                onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                onAuxClick={(e) => { if (e.button !== 1) return; e.preventDefault(); if (!tab.pinned) closeTab(e, tab.path); }}
+                onContextMenu={(e) => {
+                  e.preventDefault(); e.stopPropagation();
+                  setActiveMenu(null); setContextMenu(null); setEditorMenu(null);
+                  setTabMenu({ x: e.clientX, y: e.clientY, path: tab.path });
+                }}
+              >
+                {tab.pinned && (
+                  <svg className="tab-pin" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-label="Pinned">
+                    <path d="M12 17v5" /><path d="M9 10.8V5h6v5.8l2.6 3.2a1 1 0 0 1-.8 1.6H7.2a1 1 0 0 1-.8-1.6z" /><path d="M8 5h8" />
+                  </svg>
+                )}
+                {tab.pinned ? tab.path.split('/').pop() : tab.path} {tab.isDirty && '*'}
+                {!tab.pinned && <button className="tab-close" title="Close (middle-click also closes)" onClick={(e) => closeTab(e, tab.path)}>×</button>}
               </div>
             ))}
             {pdfUrl && activeTabPath.endsWith('.typ') && (
@@ -8281,6 +8432,19 @@ ${byline ? `
             )}
           </div>
           <div className="editor-container" style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column' }}>
+            {plainText && activeTab && (() => {
+              void modelTick;
+              const ed = editorRef.current;
+              const model = ed?.getModel();
+              if (!ed || !model || String(model.uri.path || '').replace(/^\/+/, '') !== activeTab.path) return null;
+              return (
+                <Suspense fallback={null}>
+                  <PlainTextView key={activeTab.path} editor={ed} model={model} fontSize={editorFontSize}
+                    dir={editorTextDir === 'rtl' ? 'rtl' : editorTextDir === 'ltr' ? 'ltr' : 'auto'}
+                    onClose={() => togglePlainText(false)} />
+                </Suspense>
+              );
+            })()}
             {activeTab ? (
               (() => {
                 const ext = (activeTabPath.split('.').pop() || '').toLowerCase();
@@ -8416,6 +8580,19 @@ ${byline ? `
                       e.onDidDispose(() => {
                         if (editorRef.current === e) editorRef.current = null;
                       });
+                      // Issue #55: folded sections are remembered per file and project.
+                      const foldMemory = attachFoldMemory(e, {
+                        pathOf: (model) => (model ? String(model.uri.path || '').replace(/^\/+/, '') : null),
+                        load: (path) => foldsFor(projectViews(), viewKey(), path),
+                        store: (path, regions) => setFolds(projectViews(), viewKey(), path, regions),
+                        changed: scheduleSaveSession,
+                      });
+                      e.onDidDispose(() => foldMemory.dispose());
+                      e.onDidChangeModel(() => setModelTick(n => n + 1));
+                      // Issue #56: colour // TODO: and the other tags.
+                      const tagged = attachTaggedCommentDecorations(e, monacoInstance);
+                      taggedDecorationsRef.current = tagged;
+                      e.onDidDispose(() => { tagged.dispose(); if (taggedDecorationsRef.current === tagged) taggedDecorationsRef.current = null; });
                       // Tell anything holding the old editor that this one replaced it.
                       setEditorEpoch(n => n + 1);
                       // Remember cursor position for session restore (debounced write)
@@ -8802,7 +8979,8 @@ ${byline ? `
         compileDelay={compileDelay} onCompileDelay={setCompileDelay}
         historyInterval={historyInterval} onHistoryInterval={setHistoryInterval}
         hideTitleBar={hideTitleBar} onHideTitleBar={setHideTitleBar}
-        gpuDrawing={gpuDrawing} onGpuDrawing={setGpuDrawing} /></Suspense>}
+        gpuDrawing={gpuDrawing} onGpuDrawing={setGpuDrawing}
+        tabCloseButton={tabCloseButton} onTabCloseButton={setTabCloseButton} /></Suspense>}
       {showLabelGraph && <Suspense fallback={null}><LabelGraph
         mainFile={currentMain}
         onClose={() => setShowLabelGraph(false)}
@@ -8872,6 +9050,25 @@ ${byline ? `
         />
       )}
 
+      {tabMenu && (() => {
+        const target = tabs.find(t => t.path === tabMenu.path);
+        if (!target) return null;
+        const index = tabs.indexOf(target);
+        const others = tabs.filter(t => t.path !== target.path && !t.pinned);
+        const right = tabs.slice(index + 1).filter(t => !t.pinned);
+        const run = (fn: () => void) => () => { setTabMenu(null); fn(); };
+        return (
+          <div className="context-menu dropdown" style={{ position: 'fixed', top: Math.min(tabMenu.y, window.innerHeight - 190), left: Math.min(tabMenu.x, window.innerWidth - 230), zIndex: 9999, display: 'block' }} onClick={e => e.stopPropagation()} onContextMenu={e => { e.preventDefault(); e.stopPropagation(); }}>
+            <div className="dropdown-item" onClick={run(() => togglePin(target.path))}>{target.pinned ? 'Unpin Tab' : 'Pin Tab'}</div>
+            <div className="dropdown-divider"></div>
+            <div className="dropdown-item" onClick={run(() => closeTab(null, target.path))}>Close</div>
+            <div className={`dropdown-item ${others.length ? '' : 'disabled'}`} onClick={run(() => closeTabs(others.map(t => t.path), target.path))}>Close Others</div>
+            <div className={`dropdown-item ${right.length ? '' : 'disabled'}`} onClick={run(() => closeTabs(right.map(t => t.path), right.some(t => t.path === activeTabPath) ? target.path : undefined))}>Close Tabs to the Right</div>
+            <div className="dropdown-divider"></div>
+            <div className="dropdown-item" onClick={run(() => { void copyToClipboard(target.path); })}>Copy Path</div>
+          </div>
+        );
+      })()}
       {contextMenu && (
         <div ref={contextMenuRef} className="context-menu dropdown" style={{ position: 'fixed', top: contextMenu.y, left: contextMenu.x, zIndex: 9999, display: 'block', maxHeight: 'calc(100vh - 12px)', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
           {contextMenu.type === 'empty' ? (
