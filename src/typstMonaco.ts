@@ -1,3 +1,4 @@
+import { registerSnippetCompletions } from './snippets';
 import { API } from './api';
 
 let languageDefined = false;
@@ -713,6 +714,9 @@ export function setupTypstLanguage(monacoInstance: any) {
       }
     },
   });
+
+  // Built-in and the writer's own snippets (#fig, #doc, and int, pdv … in maths).
+  registerSnippetCompletions(monacoInstance, languageId, (model: any, position: any) => inRawBlock(model, position) || inImageArg(model, position));
 
   // ─── Control-flow: content-block ([ ]) variants ────────────────────────────
   // Typst lets `if`/`else`/`for`/`while` take EITHER a code block `{ … }` (runs

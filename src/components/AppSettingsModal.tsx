@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import SnippetSettings from './SnippetSettings';
 import { THEMES, type ThemeId } from '../themes';
 import { TEXT_DIRECTIONS, type TextDirection } from '../textDirection';
 import { getInterpreter, getPlotFormat, setInterpreter, setPlotFormat, type PlotFormat } from '../prefs';
@@ -52,7 +53,7 @@ type Dictionary = { code: string; name: string; kb: number; installed: boolean; 
 
 type SettingsProps = {
   onClose: () => void,
-  initialTab?: 'general' | 'spelling',
+  initialTab?: 'general' | 'spelling' | 'snippets',
   initialSearch?: string,
   onDictionaryChange?: () => void,
   theme: ThemeId, onTheme: (t: ThemeId) => void,
@@ -71,7 +72,7 @@ const LINUX_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in wind
 
 export default function AppSettingsModal({ onClose, initialTab, initialSearch, onDictionaryChange, theme, onTheme, fontSize, onFontSize, textDirection, onTextDirection, compileDelay, onCompileDelay, historyInterval, onHistoryInterval, hideTitleBar, onHideTitleBar, gpuDrawing, onGpuDrawing, tabCloseButton, onTabCloseButton }: SettingsProps) {
   const saveKeys = keys('⌘S');
-  const [activeTab, setActiveTab] = useState<'general' | 'spelling' | 'interpreters' | 'git' | 'cloud'>(initialTab || 'general');
+  const [activeTab, setActiveTab] = useState<'general' | 'spelling' | 'snippets' | 'interpreters' | 'git' | 'cloud'>(initialTab || 'general');
   const [tools, setTools] = useState<Tools | null>(null);
   const [tinymist, setTinymist] = useState<TinymistStatus | null>(null);
   const [toolchain, setToolchain] = useState<ToolchainStatus | null>(null);
@@ -286,12 +287,12 @@ export default function AppSettingsModal({ onClose, initialTab, initialSearch, o
       <div className="modal-content" style={{ width: '640px', maxWidth: '94vw', display: 'flex', flexDirection: 'row', height: '480px', maxHeight: '86vh', padding: 0, overflow: 'hidden' }} onClick={e => e.stopPropagation()}>
         <div style={{ width: '180px', flex: '0 0 180px', background: 'var(--panel-bg)', borderRight: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column' }}>
           <div style={{ padding: '15px', fontWeight: 'bold', borderBottom: '1px solid var(--border-color)' }}>App Settings</div>
-          {(['general', 'spelling', 'interpreters', 'git', 'cloud'] as const).map(t => (
+          {(['general', 'spelling', 'snippets', 'interpreters', 'git', 'cloud'] as const).map(t => (
             <div key={t}
               style={{ padding: '10px 15px', cursor: 'pointer', background: activeTab === t ? 'var(--accent)' : 'transparent', color: activeTab === t ? 'var(--on-accent)' : 'var(--text-main)' }}
               onClick={() => setActiveTab(t)}
             >
-              {t === 'general' ? 'General' : t === 'spelling' ? 'Spelling' : t === 'interpreters' ? 'Interpreters' : t === 'git' ? 'Git & GitHub' : 'Cloud Accounts'}
+              {t === 'general' ? 'General' : t === 'spelling' ? 'Spelling' : t === 'snippets' ? 'Snippets' : t === 'interpreters' ? 'Interpreters' : t === 'git' ? 'Git & GitHub' : 'Cloud Accounts'}
             </div>
           ))}
         </div>
@@ -461,6 +462,7 @@ export default function AppSettingsModal({ onClose, initialTab, initialSearch, o
             </div>
           )}
 
+          {activeTab === 'snippets' && <SnippetSettings />}
           {activeTab === 'spelling' && (
             <div>
               <h2 style={{ marginTop: 0 }}>Spelling</h2>

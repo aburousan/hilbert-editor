@@ -42,8 +42,30 @@ function carry(offset: number, s: { start: number; oldEnd: number; newEnd: numbe
   return s.newEnd;
 }
 
+// Where the caret at `offset` sits, in pixels from the top of the box: the text
+// before it laid out in a copy with the box's own width and font.
+function caretTop(box: HTMLTextAreaElement, offset: number): number {
+  const style = getComputedStyle(box);
+  const copy = document.createElement('div');
+  for (const key of ['fontFamily', 'fontSize', 'lineHeight', 'letterSpacing', 'padding', 'tabSize', 'whiteSpace', 'overflowWrap', 'wordBreak', 'boxSizing', 'direction'] as const) {
+    (copy.style as any)[key] = (style as any)[key];
+  }
+  copy.style.position = 'absolute';
+  copy.style.visibility = 'hidden';
+  copy.style.width = `${box.clientWidth}px`;
+  copy.textContent = box.value.slice(0, offset);
+  const mark = document.createElement('span');
+  mark.textContent = '\u200b';
+  copy.appendChild(mark);
+  box.parentElement!.appendChild(copy);
+  const top = mark.offsetTop;
+  copy.remove();
+  return top;
+}
+
 export default function PlainTextView({ editor, model, fontSize, dir, onClose }: Props) {
   const area = useRef<HTMLTextAreaElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   // The text both sides agreed on last. Anything in the box that differs from it
   // is an edit made here; anything in the document that differs is an edit made
   // elsewhere.
@@ -52,19 +74,37 @@ export default function PlainTextView({ editor, model, fontSize, dir, onClose }:
 
   useEffect(() => {
     const box = area.current;
-    if (!box || !model) return;
+    const pane = scroller.current;
+    if (!box || !pane || !model) return;
+    // The box is as tall as its text and the pane around it scrolls, the way a
+    // note or a mail is laid out. Grammarly puts its button at the bottom right
+    // of the text field, so it sits just under the writing instead of at the
+    // bottom of the window.
+    const fit = () => {
+      const keep = pane.scrollTop;
+      box.style.height = 'auto';
+      box.style.height = `${box.scrollHeight}px`;
+      pane.scrollTop = keep;
+    };
     const eol = () => model.getEOL?.() ?? '\n';
     // A textarea only ever holds \n. A file with Windows line endings is shown
     // with \n here and converted back on the way into the document.
     const docText = () => { const t = model.getValue(); return eol() === '\n' ? t : t.split(eol()).join('\n'); };
     synced.current = docText();
     box.value = synced.current;
+    fit();
     const pos = editor?.getPosition?.();
+    let at = 0;
     if (pos) {
-      const at = Math.min(box.value.length, model.getOffsetAt(pos) - (eol() === '\n' ? 0 : (pos.lineNumber - 1) * (eol().length - 1)));
+      at = Math.min(box.value.length, model.getOffsetAt(pos) - (eol() === '\n' ? 0 : (pos.lineNumber - 1) * (eol().length - 1)));
       box.setSelectionRange(at, at);
     }
-    box.focus();
+    box.focus({ preventScroll: true });
+    // Open at the line the code editor was on.
+    pane.scrollTop = Math.max(0, box.offsetTop + caretTop(box, at) - pane.clientHeight / 3);
+    // A narrower or wider pane rewraps the text, and changes its height.
+    const resize = new ResizeObserver(fit);
+    resize.observe(pane);
 
     // Edits made in the box go into the document.
     const push = () => {
@@ -113,11 +153,12 @@ export default function PlainTextView({ editor, model, fontSize, dir, onClose }:
       const span = changedSpan(box.value, next);
       const a = carry(box.selectionStart, span);
       const b = carry(box.selectionEnd, span);
-      const scroll = box.scrollTop;
+      const scroll = pane.scrollTop;
       box.value = next;
       synced.current = next;
       box.setSelectionRange(a, b);
-      box.scrollTop = scroll;
+      fit();
+      pane.scrollTop = scroll;
     };
 
     // The caret, mirrored into the code editor (for toolbar buttons and the
@@ -137,7 +178,7 @@ export default function PlainTextView({ editor, model, fontSize, dir, onClose }:
     let caretTimer: ReturnType<typeof setTimeout> | null = null;
     const caretLater = () => { if (caretTimer) clearTimeout(caretTimer); caretTimer = setTimeout(mirrorCaret, 120); };
 
-    const onInput = () => { push(); caretLater(); };
+    const onInput = () => { push(); fit(); caretLater(); };
     box.addEventListener('input', onInput);
     box.addEventListener('change', push);
     box.addEventListener('blur', push);
@@ -148,9 +189,19 @@ export default function PlainTextView({ editor, model, fontSize, dir, onClose }:
     // Some writing tools set a text field's value through the accessibility
     // interface without the page seeing an input event. A cheap comparison now
     // and then catches those corrections.
-    const poll = setInterval(() => { if (box.value !== synced.current) push(); }, 700);
+    const poll = setInterval(() => { if (box.value !== synced.current) { push(); fit(); } }, 700);
+    // A click on the empty part of the pane, below the text, goes to the end.
+    const toEnd = (e: MouseEvent) => {
+      if (e.target !== pane) return;
+      e.preventDefault();
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    };
+    pane.addEventListener('mousedown', toEnd);
     return () => {
       push();
+      resize.disconnect();
+      pane.removeEventListener('mousedown', toEnd);
       clearInterval(poll);
       if (caretTimer) clearTimeout(caretTimer);
       sub.dispose();
@@ -169,15 +220,18 @@ export default function PlainTextView({ editor, model, fontSize, dir, onClose }:
         <span>Plain text view: Grammarly and other writing tools can read and correct this.</span>
         <button onClick={onClose} title="View → Plain Text View">Back to the code editor</button>
       </div>
-      <textarea
-        ref={area}
-        aria-label="Document text"
-        dir={dir}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
-        style={{ fontSize }}
-      />
+      <div className="plain-text-scroll" ref={scroller}>
+        <textarea
+          ref={area}
+          rows={1}
+          aria-label="Document text"
+          dir={dir}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          style={{ fontSize }}
+        />
+      </div>
     </div>
   );
 }

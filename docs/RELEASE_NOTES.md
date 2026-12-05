@@ -4,6 +4,38 @@ Paste the current section into the GitHub release when you cut a tag.
 
 ---
 
+## 0.2.14
+
+Grammarly and other writing tools can now check your text, through a new Plain Text View. Tabs can be pinned and closed with a middle click, folded sections stay folded, and notes such as // TODO: are coloured and collected in one list. There are also snippets for common Typst blocks and maths, as in VS Code, and you can add your own.
+
+### Grammarly and other writing tools (issue #57)
+
+Grammarly could not read Hilbert's editor. Turn on View → Plain Text View and the file opens as a plain text box, which Grammarly Desktop and similar tools can read and correct. A correction you accept goes into the file and the preview like any other edit. Turn it off again to get the full editor back.
+
+### Tabs (issues #53 and #54)
+
+A middle click closes a tab. Right-click a tab to pin it, close it, close the others or the ones to its right, or copy its path. Pinned tabs stay at the left and come back when you reopen the project. Settings → Close button on tabs shows the × always, only on the active tab and under the pointer, or never.
+
+Reopening a tab you had closed, by clicking the file in the file tree, sometimes left "No file selected". That is fixed.
+
+### Folded sections are remembered (issue #55)
+
+Folds are kept for each file and project, after closing the tab, switching projects or restarting Hilbert.
+
+### Tagged comments (issue #56)
+
+A comment such as // TODO: add a figure or // QUESTION (Kazi, 05/12/2026): move this chapter first? is a note to yourself that never reaches the PDF. Hilbert colours the tag, marks it in the scrollbar, and lists every one in the new Comments tab next to File Outline, for the open file or the whole project. Click one to go to its line. The form is the one Typesetter uses, so the notes carry over between the two editors.
+
+To write one, type // and pick a tag (TODO, NOTE, FIXME, HACK, CHECK, QUESTION) from the list, or press Ctrl+Shift+T (⌘⇧T on a Mac) to add one at the end of the line. Hilbert fills in today's date, and your name if you set it in Settings → Snippets. You can add your own tags there too, such as IDEA or CITE.
+
+### Snippets
+
+Type a snippet's name and pick it from the list to insert it, then press Tab to move between its blanks. Document snippets start with #, such as #fig, #tab, #eq, #align, #thm or #doc, so ordinary words never expand. Maths snippets, such as fr, int, sum, lim, pdv, mat, cases or ket, work inside $…$.
+
+Settings → Snippets (also Edit → Snippets...) lists the built-in snippets, and you can switch any of them off. You can write your own, or import a VS Code snippets file such as typst.json, and export yours in the same format.
+
+---
+
 ## 0.2.13
 
 You can open the file an #include points at, or create it if it is missing. The file tree lists folders first, and printing prints the preview. The Feynman studio can now draw loop-integral notes and hadron-correlator figures. A saving bug from 0.2.12 is fixed.

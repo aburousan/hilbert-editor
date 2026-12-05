@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { API } from '../api';
 import {
-  ANY_TAG_KEY, anyTagEnabled, parseTaggedComments, parseTaggedLine, STANDARD_TAGS, tagColor,
+  ANY_TAG_KEY, anyTagEnabled, knownTags, parseTaggedComments, parseTaggedLine, tagColor, TAGS_CHANGED,
   type TaggedComment,
 } from '../taggedComments';
 
@@ -28,6 +28,13 @@ export default function TaggedCommentsList({ activePath, openTabs, onJump, onTag
     try { return localStorage.getItem(SCOPE_KEY) === 'project' ? 'project' : 'file'; } catch { return 'file'; }
   });
   const [anyTag, setAnyTag] = useState(anyTagEnabled);
+  // Your own tags (Settings → Snippets) change what counts as a tag.
+  const [tagSet, setTagSet] = useState(() => knownTags().join(','));
+  useEffect(() => {
+    const update = () => setTagSet(knownTags().join(','));
+    window.addEventListener(TAGS_CHANGED, update);
+    return () => window.removeEventListener(TAGS_CHANGED, update);
+  }, []);
   const [only, setOnly] = useState<string | null>(null);
   const [disk, setDisk] = useState<{ path: string; lines: { lineNum: number; text: string }[] }[]>([]);
   const [loading, setLoading] = useState(false);
@@ -83,14 +90,15 @@ export default function TaggedCommentsList({ activePath, openTabs, onJump, onTag
     for (const [path, content] of open) out.push(...fromTab(path, content));
     out.sort((a, b) => (a.path === b.path ? a.line - b.line : a.path.localeCompare(b.path)));
     return out;
-  }, [scope, activePath, openTabs, disk, anyTag]);
+  }, [scope, activePath, openTabs, disk, anyTag, tagSet]);
 
   const tags = useMemo(() => {
     const counts = new Map<string, number>();
     for (const c of found) counts.set(c.tag, (counts.get(c.tag) ?? 0) + 1);
-    const order = (t: string) => { const i = (STANDARD_TAGS as readonly string[]).indexOf(t); return i < 0 ? 99 : i; };
+    const known = tagSet.split(',');
+    const order = (t: string) => { const i = known.indexOf(t); return i < 0 ? 999 : i; };
     return [...counts.entries()].sort((a, b) => order(a[0]) - order(b[0]) || a[0].localeCompare(b[0]));
-  }, [found]);
+  }, [found, tagSet]);
   const shown = only ? found.filter(c => c.tag === only) : found;
 
   const chooseScope = (next: Scope) => {
@@ -120,7 +128,7 @@ export default function TaggedCommentsList({ activePath, openTabs, onJump, onTag
           <button style={small} onClick={fetchProject} title="Read the files again">{loading ? '…' : '↻'}</button>
         )}
         <label style={{ marginLeft: 'auto', fontSize: '0.7rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}
-          title="Besides NOTE, TODO, FIXME, HACK, CHECK and QUESTION, list any word in capitals followed by a colon, such as // IDEA:">
+          title="Besides NOTE, TODO, FIXME, HACK, CHECK, QUESTION and your own tags (Settings → Snippets), list any word in capitals followed by a colon, such as // IDEA:">
           <input type="checkbox" checked={anyTag} onChange={toggleAnyTag} style={{ margin: 0 }} />
           any CAPS tag
         </label>

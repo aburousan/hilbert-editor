@@ -19,6 +19,35 @@ export const TAG_COLORS: Record<string, string> = {
   QUESTION: '#22d3ee',
 };
 export const OTHER_TAG_COLOR = '#94a3b8';
+
+// The writer's own tags, such as IDEA or CITE, offered and listed like the
+// standard ones. Kept in memory so parsing a whole project reads storage once.
+export const TAG_NAME = /^[A-Z][A-Z0-9_]+$/;
+export const CUSTOM_TAGS_KEY = 'hilbert.customCommentTags';
+export const TAGS_CHANGED = 'hilbert:comment-tags-changed';
+let customCache: string[] | null = null;
+export function getCustomTags(): string[] {
+  if (customCache) return customCache;
+  let list: unknown = [];
+  try { list = JSON.parse(localStorage.getItem(CUSTOM_TAGS_KEY) || '[]'); } catch { /* none */ }
+  customCache = Array.isArray(list) ? cleanTags(list) : [];
+  return customCache;
+}
+// Capitals, digits and _, two letters or more, no repeats and none of the six.
+export function cleanTags(list: unknown[]): string[] {
+  const out: string[] = [];
+  for (const t of list) {
+    const tag = typeof t === 'string' ? t.trim().toUpperCase() : '';
+    if (TAG_NAME.test(tag) && !(STANDARD_TAGS as readonly string[]).includes(tag) && !out.includes(tag)) out.push(tag);
+  }
+  return out;
+}
+export function setCustomTags(list: unknown[]) {
+  customCache = cleanTags(list);
+  try { localStorage.setItem(CUSTOM_TAGS_KEY, JSON.stringify(customCache)); } catch { /* kept for this session */ }
+  window.dispatchEvent(new Event(TAGS_CHANGED));
+}
+export const knownTags = (): string[] => [...STANDARD_TAGS, ...getCustomTags()];
 export const tagColor = (tag: string) => TAG_COLORS[tag] ?? OTHER_TAG_COLOR;
 
 export interface TaggedComment {
@@ -54,7 +83,7 @@ export function parseTaggedLine(lineText: string, line: number, anyTag: boolean)
   const m = LINE.exec(lineText);
   if (!m) return null;
   const tag = m[3];
-  if (!anyTag && !(STANDARD_TAGS as readonly string[]).includes(tag)) return null;
+  if (!anyTag && !knownTags().includes(tag)) return null;
   const slashes = m.index + m[1].length;
   const tagStart = lineText.indexOf(tag, slashes + m[2].length);
   const colon = lineText.indexOf(':', tagStart + tag.length);
@@ -115,6 +144,8 @@ export function attachTaggedCommentDecorations(editor: any, monaco: any): { disp
     editor.onDidChangeModelContent(later),
     editor.onDidChangeModelLanguage?.(refresh),
   ].filter(Boolean);
+  window.addEventListener(TAGS_CHANGED, refresh);
+  subs.push({ dispose: () => window.removeEventListener(TAGS_CHANGED, refresh) });
   refresh();
   return {
     refresh,

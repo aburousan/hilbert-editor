@@ -2097,7 +2097,8 @@ details > summary::-webkit-details-marker {
 .plain-text-bar { display: flex; align-items: center; gap: 10px; padding: 4px 12px; font-size: 0.74rem; color: var(--text-muted); border-bottom: 1px solid var(--border-color); background: var(--panel-bg); }
 .plain-text-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plain-text-bar button { background: transparent; border: 1px solid var(--border-color); color: var(--text-main); border-radius: 5px; padding: 2px 9px; font-size: 0.72rem; cursor: pointer; }
-.plain-text-view textarea { flex: 1; width: 100%; resize: none; border: none; outline: none; padding: 14px 18px; background: var(--bg-color); color: var(--text-main); font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, Menlo, monospace); line-height: 1.55; tab-size: 2; white-space: pre-wrap; overflow-wrap: anywhere; }
+.plain-text-scroll { flex: 1; min-height: 0; overflow-y: auto; cursor: text; }
+.plain-text-view textarea { display: block; box-sizing: border-box; width: 100%; overflow: hidden; resize: none; border: none; outline: none; padding: 14px 18px; background: var(--bg-color); color: var(--text-main); font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, Menlo, monospace); line-height: 1.55; tab-size: 2; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Themes with a see-through editor background would otherwise show the code
    editor's text behind the box. It stays mounted, only unseen. */
 .editor-container:has(> .plain-text-view) > :not(.plain-text-view) { visibility: hidden; }

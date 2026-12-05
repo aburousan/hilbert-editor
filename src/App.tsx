@@ -8,6 +8,7 @@ import { keys } from './keys';
 import { THEMES, DEFAULT_THEME, isThemeId, themeInfo, themeAttribute, nextTheme, type ThemeId } from './themes';
 import { BIDI_MARKS, HAS_RTL, INVISIBLE, INVISIBLE_ALL, blockAfter, invisibleName, isolateMarks, isTextDirection, lineDirection, segmentLine, type OpenBlock, type TextDirection } from './textDirection';
 import { attachFoldMemory } from './foldMemory';
+import { allSnippetPrefs, applySnippetPrefs, commentTags, taggedCommentHead } from './snippets';
 import { attachTaggedCommentDecorations } from './taggedComments';
 import { foldsFor, pinnedPaths, renameInViews, sanitizeViews, setFolds, setPinnedPaths, type ProjectViews } from './projectViews';
 import { allInterpreters, applyInterpreters, applyPlotFormat, embeddableInTypst, getInterpreter, getPlotFormat, PREFS_CHANGED } from './prefs';
@@ -967,7 +968,7 @@ export default function App() {
   const [showAppSettings, setShowAppSettings] = useState(false);
   // Which page App Settings opens on, so "Get one" in the proofread panel lands
   // on the dictionaries rather than on General.
-  const [settingsTab, setSettingsTab] = useState<'general' | 'spelling'>('general');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'spelling' | 'snippets'>('general');
   const [settingsSearch, setSettingsSearch] = useState('');
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
   // The section under the file tree shows the File Outline or the tagged Comments (issue #56).
@@ -1785,6 +1786,7 @@ export default function App() {
         if (problems) setProblemsHeight(problems);
         applyInterpreters(saved.interpreters);
         applyPlotFormat(saved.plotFormat);
+        applySnippetPrefs(saved.snippets);
         // Native windows can have different loopback ports, so carry this
         // preference through the shared settings file there. Browser-hosted
         // visitors keep their own local toolbar instead of changing everyone
@@ -1821,6 +1823,7 @@ export default function App() {
           layout: { sidebar: sidebarWidth, editor: editorWidth, tree: treeHeight, problems: problemsHeight },
           interpreters: allInterpreters(),
           plotFormat: getPlotFormat(),
+          snippets: allSnippetPrefs(),
           ...(IS_NATIVE_APP ? { toolbarHidden: hiddenToolbarTools } : {}),
           linuxHideTitleBar: hideTitleBar,
           linuxGpuDrawing: gpuDrawing,
@@ -2811,6 +2814,7 @@ export default function App() {
     'S-y': () => setShowHandwriting(true),
     'S-b': () => insertCodeBlock(),
     'S-h': () => insertHRule(),
+    'S-t': () => insertTaggedComment(),
     'b': () => wrapSelection('*', '*'),
     'i': () => wrapSelection('_', '_'),
     'e': () => wrapSelection('$', '$'),
@@ -5873,6 +5877,25 @@ ${byline ? `
   };
 
   const insertHRule = () => insertCode('\n#line(length: 100%, stroke: 0.5pt)\n');
+  // Issue #56: a tagged comment, `// TODO (name, date): `, with the tag picked
+  // from a short list. On an empty line it fills the line; after text it goes at
+  // the end of the line, the way a note beside the text is usually written.
+  const insertTaggedComment = () => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const pos = editor?.getPosition();
+    if (!editor || !model || !pos) return;
+    const line = model.getLineContent(pos.lineNumber);
+    const end = { lineNumber: pos.lineNumber, column: line.length + 1 };
+    editor.setPosition(end);
+    const escape = (t: string) => t.replace(/[\\$}]/g, m => `\\${m}`);
+    const head = escape(taggedCommentHead('\u0000')).replace('\u0000', `\${1|${commentTags().join(',')}|}`);
+    const snippet = `${line.trim() ? (line.endsWith(' ') ? '' : ' ') : ''}// ${head}: $0`;
+    const controller: any = editor.getContribution?.('snippetController2');
+    if (controller?.insert) controller.insert(snippet);
+    else editor.executeEdits('tagged-comment', [{ range: new monaco!.Range(end.lineNumber, end.column, end.lineNumber, end.column), text: snippet.replace(/\$\{1\|([^,|]+)[^}]*\}/, '$1').replace('$0', '') }]);
+    editor.focus();
+  };
 
   const insertSideNote = () => setInputModal({
     title: 'Insert Margin / Side Note',
@@ -7483,6 +7506,8 @@ ${byline ? `
     }] : []),
     ...(collab ? [{ category: 'Collaborate', title: 'Leave the shared project', run: stopCollab }] : []),
     { category: 'View', title: 'Toggle Sidebar', run: toggleSidebar },
+    { category: 'Edit', title: 'Insert Tagged Comment (TODO, NOTE, FIXME…)', hint: keys('⌘⇧T'), run: insertTaggedComment },
+    { category: 'Edit', title: 'Snippets… (built-in, your own, import from VS Code)', run: () => { setSettingsTab('snippets'); setShowAppSettings(true); } },
     { category: 'View', title: 'Plain Text View (for Grammarly and other writing tools)', run: () => togglePlainText() },
     ...(Object.keys(PANEL_LABELS) as PanelKey[]).map(key => ({
       category: 'View', title: `Show / Hide ${PANEL_LABELS[key]}`, run: () => togglePanel(key),
@@ -7667,6 +7692,8 @@ ${byline ? `
                   <div className="dropdown-item" onClick={() => { toggleComment(); setActiveMenu(null); }}>Comment / Uncomment Lines <span style={{ marginLeft: 'auto', opacity: 0.5, fontSize: '0.75rem' }}>{keys('⌘/')}</span></div>
                   <div className="dropdown-divider"></div>
                   <div className="dropdown-item" onClick={() => { toggleNumbering(); setActiveMenu(null); }}>Toggle Numbering (at cursor) <span style={{ marginLeft: 'auto', opacity: 0.5, fontSize: '0.75rem' }}>{keys('⌘⇧N')}</span></div>
+                  <div className="dropdown-item" onClick={() => { insertTaggedComment(); setActiveMenu(null); }}>Insert Tagged Comment (TODO, NOTE…) <span style={{ marginLeft: 'auto', opacity: 0.5, fontSize: '0.75rem' }}>{keys('⌘⇧T')}</span></div>
+                  <div className="dropdown-item" onClick={() => { setSettingsTab('snippets'); setShowAppSettings(true); setActiveMenu(null); }}>Snippets...</div>
                   <div className="dropdown-item" onClick={() => { toggleEquationNumbering(); setActiveMenu(null); }}>Toggle Equation Numbering (all)</div>
                   <div className="dropdown-divider"></div>
                   <div className="dropdown-item" onClick={() => { setShowToolbarPreferences(true); setActiveMenu(null); }}>Customize Toolbar...</div>
