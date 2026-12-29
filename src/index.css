@@ -1579,6 +1579,37 @@ body.is-resizing .editor-container {
 .pdf-btn:hover { background: var(--panel-elevated); border-color: var(--accent-line); color: var(--text-main); }
 .pdf-btn.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-hover); }
 .pdf-btn-icon { padding: 0 6px; }
+.pdf-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* Search in the preview: a bar under the toolbar, highlights drawn over each page
+   in a layer of their own, under the transparent text so selecting still works. */
+.pdf-find-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--border-soft);
+}
+.pdf-find-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-color);
+  color: var(--text-main);
+  font-size: 13px;
+  outline: none;
+}
+.pdf-find-bar input:focus { border-color: var(--accent-line); }
+.pdf-find-count { font-size: 12px; color: var(--text-muted); min-width: 64px; text-align: center; white-space: nowrap; }
+.pdf-find-layer { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.pdf-find-hit { position: absolute; background: rgba(255, 196, 0, 0.38); border-radius: 2px; }
+.pdf-find-hit.current { background: rgba(255, 120, 0, 0.55); outline: 2px solid rgba(255, 120, 0, 0.9); }
+.pdf-wrap.pdf-dark .pdf-find-hit { background: rgba(255, 196, 0, 0.3); }
 .pdf-scroll {
   flex: 1;
   width: 100%;
@@ -1697,8 +1728,11 @@ body.is-resizing .editor-container {
    an English sentence with a Hebrew word in it come out in the right order,
    and it is what lets the per-line direction decorations mean anything.
 
-   Only an author rule marked important can reach an inline style. */
-.monaco-editor .view-line span[dir="rtl"] {
+   Only an author rule marked important can reach an inline style. Monaco 0.58
+   stopped writing dir="rtl" on those spans but still writes the isolate, so
+   the rule matches either. */
+.monaco-editor .view-line span[dir="rtl"],
+.monaco-editor .view-line span[style*="unicode-bidi"] {
   direction: inherit !important;
   unicode-bidi: normal !important;
 }

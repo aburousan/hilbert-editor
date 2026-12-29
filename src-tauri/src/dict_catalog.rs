@@ -125,3 +125,60 @@ pub const CATALOG: &[Cat] = &[
     Cat { code: "uk_UA", name: "Ukrainian (Ukraine)", path: "uk_UA/uk_UA", kb: 8710, extra: &["README_hyph_uk_UA.txt", "README_th_uk_UA.txt"] },
     Cat { code: "vi_VN", name: "Vietnamese (Vietnam)", path: "vi/vi_VN", kb: 38, extra: &["LICENSES-en.txt", "LICENSES-vi.txt"] },
 ];
+
+// Dictionaries the LibreOffice collection does not have, fetched from where
+// their authors publish them. Each is pinned — a commit, or the archive's
+// checksum — so what Hilbert installs is the file that was checked, and a
+// changed upstream file is refused rather than installed unseen.
+//
+// Searched for and not found as freely licensed Hunspell dictionaries (in
+// LibreOffice, wooorm/dictionaries, JetBrains, plainlib and Mozilla's add-ons,
+// December 2026): Pashto, Sindhi, Uyghur and Dhivehi.
+pub struct Elsewhere {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub kb: u32,
+    pub fetch: Fetch,
+    /// Saved beside the dictionary as `<code>.SOURCE.txt`: where it came from
+    /// and under what licence.
+    pub note: &'static str,
+}
+
+pub enum Fetch {
+    /// Separate files. `extra` is (url, name to save it under).
+    Plain { aff: &'static str, dic: &'static str, extra: &'static [(&'static str, &'static str)] },
+    /// One zip archive (a Firefox dictionary add-on), checked against its
+    /// SHA-256 before anything is read out of it.
+    Zip { url: &'static str, sha256: &'static str, aff: &'static str, dic: &'static str },
+}
+
+pub const ELSEWHERE: &[Elsewhere] = &[
+    Elsewhere {
+        code: "ur",
+        name: "Urdu",
+        kb: 1377,
+        fetch: Fetch::Zip {
+            url: "https://addons.mozilla.org/firefox/downloads/file/4270188/urdu_dictionary-0.64.3resigned1.xpi",
+            sha256: "3dad4fa9a357510e2fbe30ad923deab7f828ac77aee63465aafa5cdf7516f505",
+            aff: "dictionaries/ur.aff",
+            dic: "dictionaries/ur.dic",
+        },
+        note: "Urdu Dictionary 0.64.3, the Firefox dictionary add-on \"urdu-dictionary\"\n\
+               https://addons.mozilla.org/firefox/addon/urdu-dictionary/\n\
+               Licence: Mozilla Public License 1.1, https://www.mozilla.org/MPL/MPL-1.1.html\n",
+    },
+    Elsewhere {
+        code: "yi",
+        name: "Yiddish",
+        kb: 2345,
+        fetch: Fetch::Plain {
+            aff: "https://raw.githubusercontent.com/alephreish/hunspell-yi/9f537e5a46caf571c91d86e8a3cf5d0f4ac77192/yi.aff",
+            dic: "https://raw.githubusercontent.com/alephreish/hunspell-yi/9f537e5a46caf571c91d86e8a3cf5d0f4ac77192/yi.dic",
+            extra: &[("https://raw.githubusercontent.com/alephreish/hunspell-yi/9f537e5a46caf571c91d86e8a3cf5d0f4ac77192/LICENSE", "LICENSE")],
+        },
+        note: "Hunspell Yiddish dictionary, based on the corpora collected by\n\
+               Raphael A. Finkel, Simche Taub and Andrey Rozenberg.\n\
+               https://github.com/alephreish/hunspell-yi (commit 9f537e5)\n\
+               Licence: GNU General Public License v3.0 (yi.LICENSE)\n",
+    },
+];

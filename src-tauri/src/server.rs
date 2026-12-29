@@ -247,6 +247,10 @@ fn release_workspace_user(path: &Path) -> bool {
 fn use_ring() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // rustls 0.23.48 deprecated this because ring has no post-quantum key
+        // exchange; aws-lc-rs has, but it is the build trouble described above.
+        // The requests here (updater, packages) are ordinary TLS, so ring stays.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -951,28 +955,15 @@ async fn toolchain_status() -> Response {
 // isolated form, so the text is legible only to someone who already knows what
 // it should say, and the fix is to name a family that is really installed.
 async fn fonts_list(State(st): St) -> Response {
-    let Some(typst) = which("typst") else {
-        return Json(json!({ "available": false, "families": [] })).into_response();
-    };
+    // Read from the compiler built into Hilbert, the one that typesets the
+    // document, with the same system, embedded and project fonts. Asking the
+    // `typst` command instead gave an empty list whenever it was not installed,
+    // and the font advice then said no suitable font was there.
     let ws = st.ws();
-    let mut args: Vec<String> = vec!["fonts".into()];
-    if ws.join("fonts").is_dir() {
-        args.push("--font-path".into());
-        args.push("fonts".into());
+    match tokio::task::spawn_blocking(move || crate::jump::font_families(&ws)).await {
+        Ok(families) => Json(json!({ "available": true, "families": families })).into_response(),
+        Err(_) => Json(json!({ "available": false, "families": [] })).into_response(),
     }
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Ok(out) = run_cmd(&typst, &argv, Some(&ws), Some(8000)).await else {
-        return Json(json!({ "available": false, "families": [] })).into_response();
-    };
-    // One family per line, and `typst fonts` repeats a family once per style
-    // unless asked otherwise, so this keeps the first of each.
-    let mut families: Vec<&str> = Vec::new();
-    for line in out.stdout.lines() {
-        let name = line.trim();
-        if name.is_empty() || line.starts_with(char::is_whitespace) { continue; }
-        if !families.contains(&name) { families.push(name); }
-    }
-    Json(json!({ "available": true, "families": families })).into_response()
 }
 
 // Typst's PDF format has no SyncTeX sidecar. The compiler does, however, retain
@@ -8243,6 +8234,7 @@ fn reading_json(how: &crate::proofread::Reading) -> Value {
 
 fn dictionary_name(code: &str) -> Option<&'static str> {
     crate::dict_catalog::CATALOG.iter().find(|c| c.code == code).map(|c| c.name)
+        .or_else(|| crate::dict_catalog::ELSEWHERE.iter().find(|c| c.code == code).map(|c| c.name))
 }
 
 /// The language's own name, for a message about a language we cannot check.
@@ -8252,6 +8244,7 @@ fn language_name(lang: &str) -> Option<&'static str> {
         .iter()
         .find(|c| c.code.split('_').next() == Some(lang))
         .map(|c| c.name.split(" (").next().unwrap_or(c.name))
+        .or_else(|| crate::dict_catalog::ELSEWHERE.iter().find(|c| c.code == lang).map(|c| c.name))
 }
 
 // Lazy spelling suggestions for the words the client actually displays. Kept
@@ -8307,11 +8300,22 @@ async fn dictionaries_list() -> Response {
             })
         })
         .collect();
+    let elsewhere = crate::dict_catalog::ELSEWHERE.iter().map(|c| {
+        json!({
+            "code": c.code,
+            "name": c.name,
+            "kb": c.kb,
+            "installed": have.iter().any(|h| h == c.code),
+            "builtin": false,
+        })
+    });
+    let list: Vec<Value> = list.into_iter().chain(elsewhere).collect();
     // A dictionary the writer dropped in themselves is real even though the
     // catalog has never heard of it.
     let extra: Vec<Value> = have
         .iter()
         .filter(|h| !crate::dict_catalog::CATALOG.iter().any(|c| c.code == h.as_str()))
+        .filter(|h| !crate::dict_catalog::ELSEWHERE.iter().any(|c| c.code == h.as_str()))
         .map(|h| json!({ "code": h, "name": h, "kb": 0, "installed": true, "builtin": false }))
         .collect();
     Json(json!({
@@ -8324,6 +8328,9 @@ async fn dictionaries_list() -> Response {
 async fn dictionaries_install(State(st): St, body: Bytes) -> Response {
     let v = parse_json(&body);
     let code = jstr(&v, "code").unwrap_or("");
+    if let Some(entry) = crate::dict_catalog::ELSEWHERE.iter().find(|c| c.code == code) {
+        return install_elsewhere(&st.http, entry).await;
+    }
     let Some(entry) = crate::dict_catalog::CATALOG.iter().find(|c| c.code == code) else {
         return json_err(StatusCode::BAD_REQUEST, "No dictionary with that language tag.");
     };
@@ -8351,6 +8358,65 @@ async fn dictionaries_install(State(st): St, body: Bytes) -> Response {
             files.push((dir.join(format!("{}.{name}", entry.code)), bytes));
         }
     }
+    for (path, bytes) in files {
+        if let Err(e) = write_atomic(&path, &bytes) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save {}: {e}", path.display()));
+        }
+    }
+    crate::proofread::unload(entry.code);
+    Json(json!({ "ok": true, "code": entry.code })).into_response()
+}
+
+// A dictionary from outside the LibreOffice collection: separate files, or a
+// Firefox add-on, which is a zip. Everything is fetched and checked before the
+// first byte is written, as above.
+async fn install_elsewhere(http: &reqwest::Client, entry: &crate::dict_catalog::Elsewhere) -> Response {
+    use crate::dict_catalog::Fetch;
+    let dir = crate::proofread::dict_dir();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not create {}: {e}", dir.display()));
+    }
+    let mut files: Vec<(PathBuf, Bytes)> = Vec::new();
+    match &entry.fetch {
+        Fetch::Plain { aff, dic, extra } => {
+            for (url, ext) in [(aff, "aff"), (dic, "dic")] {
+                match fetch_dictionary_file(http, url).await {
+                    Ok(bytes) => files.push((dir.join(format!("{}.{ext}", entry.code)), bytes)),
+                    Err(e) => return json_err(StatusCode::BAD_GATEWAY, e),
+                }
+            }
+            for (url, name) in extra.iter() {
+                if let Ok(bytes) = fetch_dictionary_file(http, url).await {
+                    files.push((dir.join(format!("{}.{name}", entry.code)), bytes));
+                }
+            }
+        }
+        Fetch::Zip { url, sha256, aff, dic } => {
+            let bytes = match fetch_dictionary_file(http, url).await {
+                Ok(b) => b,
+                Err(e) => return json_err(StatusCode::BAD_GATEWAY, e),
+            };
+            let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            if got != *sha256 {
+                return json_err(StatusCode::BAD_GATEWAY, format!(
+                    "The {} dictionary download is not the file Hilbert expects (its checksum changed), so it was not installed.", entry.name));
+            }
+            let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+                Ok(a) => a,
+                Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("Could not open the {} archive: {e}", entry.name)),
+            };
+            for (member, ext) in [(aff, "aff"), (dic, "dic")] {
+                let mut out = Vec::new();
+                let read = archive.by_name(member).map_err(|e| e.to_string())
+                    .and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut out).map_err(|e| e.to_string()));
+                if let Err(e) = read {
+                    return json_err(StatusCode::BAD_GATEWAY, format!("{member} is missing from the {} archive: {e}", entry.name));
+                }
+                files.push((dir.join(format!("{}.{ext}", entry.code)), Bytes::from(out)));
+            }
+        }
+    }
+    files.push((dir.join(format!("{}.SOURCE.txt", entry.code)), Bytes::from_static(entry.note.as_bytes())));
     for (path, bytes) in files {
         if let Err(e) = write_atomic(&path, &bytes) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save {}: {e}", path.display()));

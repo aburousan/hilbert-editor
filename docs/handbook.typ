@@ -452,11 +452,24 @@ formatter.
 Comment or uncomment the current line or selection with #kbd("⌘/") — it understands
 Typst, Python, Julia, `.bib` and more.
 
+*View → Typewriter Mode* keeps the line you are writing in the middle of the editor,
+and the text scrolls past it as you go. Clicking somewhere does not scroll; the next
+key you press brings that line to the middle. Nor does the view move when the text
+changes under you, from a collaborator or from another program saving the file; it
+moves only for your own keys, undo included. It is also a checkbox in *App
+Settings*, and Hilbert remembers it.
+
 == The preview
 
 The PDF recompiles as you type. It has zoom, fit-to-width, a dark PDF mode, and
 double-click-to-source, which reads the words around where you clicked so it lands on
 the right occurrence rather than the first one.
+
+The magnifier in the preview's toolbar searches the PDF, as does #kbd("⌘F") while
+the preview has focus. #kbd("Enter") and #kbd("⇧Enter") step through the matches and
+#kbd("Esc") closes the search. Case, accents and vowel marks are ignored, so `שלום`
+finds `שָׁלוֹם` and `cafe` finds `café`. The search runs again on its own after each
+compile.
 
 When a compile fails you keep the last good preview. The errors move to their own
 Problems tab and a slim strip appears at the bottom of the preview; click it for the
@@ -571,7 +584,7 @@ and checks it against the dictionary for that language. English is built into th
 application. Everything else is a dictionary you fetch once, from *App Settings →
 Spelling*, after which it works offline like the rest of Hilbert.
 
-#shot("/docs/spelling-settings.png", [Ninety-eight dictionaries, from the LibreOffice
+#shot("/docs/spelling-settings.png", [The dictionaries from the LibreOffice
 collection. Each is fetched on request, with its licence saved beside it.])
 
 The panel tells you where you stand. With no dictionary for the language, it says so
@@ -585,6 +598,11 @@ If the document names a region as well --- `#set text(lang: "en", region: "GB")`
 you have no dictionary for it, the panel names the one it fell back to and offers the
 right one. This is what stands between a British paper and being told that `colour` is a
 misspelling.
+
+Besides the LibreOffice collection there are two dictionaries from their own authors:
+Urdu (a Firefox dictionary, MPL 1.1) and Yiddish (`alephreish/hunspell-yi`, GPL 3).
+Each is saved with a note of where it came from. No free spelling dictionary could be
+found for Pashto, Sindhi, Uyghur or Dhivehi.
 
 #warn[Grammar and style are English only. The rules and the part-of-speech model behind
 them are built for English, and running them over French would produce confident
@@ -852,18 +870,25 @@ rules P2 and P3 of the Unicode bidirectional algorithm. Crucially the scan is
 strong character, because a line like `#emph[שלום]` would otherwise be called
 left-to-right on the strength of the `e` in `emph`.
 
-Three modes are available from the status bar and *App Settings*:
+Three modes are available under *App Settings → Editor text direction*:
 
 #table(
   columns: (auto, 1fr),
   [Mode], [Behaviour],
   [Automatic], [Each line follows the script you typed it in. This is what you want nearly always.],
   [Left-to-right], [Always, even for Hebrew or Arabic.],
-  [Right-to-left], [Always, even for English. The whole interface mirrors — the file tree, the outline indentation and the fold arrows included.],
+  [Right-to-left], [Always, even for English. The editor mirrors: line numbers move to the right, the scrollbar and the preview to the left, and the outline indents and folds from the right. Menus, dialogs and the file tree keep their usual side.],
 )
 
-For the individual line the heuristic gets wrong, *Edit → Flip This Line's Text
-Direction* forces it one way, then the other, then back to automatic.
+For the individual line the heuristic gets wrong, *Insert → Text Direction → Flip
+This Line* (⌘⇧X) forces it one way, then the other, then back to automatic.
+Hilbert remembers the flip with the line's text. It is still there after a restart,
+and if lines are added above it in another program, it moves with its line.
+
+*Edit → Find Ignoring Vowel Marks* searches the editor for the selected word, or the one
+already in Find, with or without its vowel marks: `كتب` finds `كَتَبَ`, and an alef
+finds the forms with hamza or madda. It does this by putting a pattern in Find with
+*Use Regular Expression* switched on.
 
 == Fixing a phrase, not a line
 

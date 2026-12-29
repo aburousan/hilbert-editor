@@ -1,6 +1,6 @@
 [package]
 name = "hilbert-editor"
-version = "0.2.14"
+version = "0.2.15"
 description = "Hilbert — an offline editor for Typst (Unofficial), aimed at maths/physics writing."
 repository = "https://github.com/aburousan/hilbert-editor"
 homepage = "https://github.com/aburousan/hilbert-editor"
@@ -63,7 +63,7 @@ regex = "1"
 base64 = "0.23"
 sha2 = "0.11"
 getrandom = "0.4"
-dirs = "6"
+dirs = "7"
 mime_guess = "2"
 percent-encoding = "2"
 open = "5"
@@ -73,10 +73,10 @@ open = "5"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 # Spreadsheet reading (xlsx/xls/xlsb/ods) so data import can convert Excel files
 # to CSV offline, with no runtime dependency on Excel or Python.
-calamine = "0.36"
+calamine = "0.40"
 # Pure-Rust zip writer for archiving a project on export — works identically on
 # Windows/macOS/Linux with no dependency on a system `zip` binary.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Proofreading: spellbook is a pure-Rust, Nuspell/Hunspell-compatible spell
 # checker; harper-core + harper-typst provide native grammar/style linting that
@@ -87,8 +87,8 @@ spellbook = "0.4"
 # every accented word in the language as a misspelling. Already in the tree via
 # reqwest, so naming it here costs nothing.
 encoding_rs = "0.8"
-harper-core = "2.8"
-harper-typst = "2.8"
+harper-core = "3.2"
+harper-typst = "3.2"
 typst = "=0.15.1"
 typst-layout = "=0.15.1"
 dunce = "1.0.5"
@@ -114,7 +114,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [target.'cfg(windows)'.dependencies]
 # The taskbar jump list, through the shell's COM interfaces. The version Tauri
 # already builds.
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Storage_EnhancedStorage",
     "Win32_System_Com",

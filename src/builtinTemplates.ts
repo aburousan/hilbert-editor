@@ -1,3 +1,4 @@
+import { RTL_FONTS, scriptFontFor } from './textDirection';
 // The preprint layout and the document that uses it live as real .typ files
 // under src/templates, so the vendored one stays readable next to upstream
 // rather than turning into an escaped string.
@@ -27,6 +28,28 @@ export interface BuiltinTemplate {
   // True when the first compile pulls a package from Universe (needs a network
   // connection once, then works offline). Shown as a small hint in the UI.
   downloadsOnce?: boolean;
+  // A template for a script the built-in fonts lack (Arabic, Hebrew). Its text
+  // holds {{FONT}}, filled with a fallback list that names only fonts this
+  // computer has, since Typst warns once for every family it cannot find.
+  script?: { lang: string; latin: string };
+}
+
+/// The template as it will be written here: {{FONT}} becomes `("Latin",
+/// "Script font")` with the best installed font for the script, or the Latin
+/// font alone and a note saying what to install.
+export function resolveTemplate(tpl: BuiltinTemplate, installed: string[] | null): BuiltinTemplate {
+  if (!tpl.script) return tpl;
+  const { lang, latin } = tpl.script;
+  const found = scriptFontFor(lang, installed);
+  const choices = RTL_FONTS[lang] || [];
+  const font = found ? `("${latin}", "${found}")` : `"${latin}"`;
+  const note = found
+    ? ''
+    : `// No ${lang === 'he' ? 'Hebrew' : 'Arabic'} font was found on this computer. Install one, such as ${choices[0]},\n// then write it after "${latin}" in the font list below.\n`;
+  return {
+    ...tpl,
+    files: tpl.files.map(f => ({ ...f, content: f.content.replace('{{FONT_NOTE}}', note).replace('{{FONT}}', font) })),
+  };
 }
 
 const SLIDES = `#import "@preview/touying:0.7.4": *
@@ -353,6 +376,56 @@ Yours sincerely,
 Your Name
 `;
 
+// Right-to-left articles. Maths and code stay left to right inside the text
+// without any marking; a Latin phrase is set apart with #text(dir: ltr).
+const ARABIC = `// Arabic article, right to left. Built-in Typst only, compiles offline.
+{{FONT_NOTE}}#set page(paper: "a4", margin: 2.5cm, numbering: "1")
+#set par(justify: true, leading: 0.8em)
+#set text(font: {{FONT}}, size: 12pt, lang: "ar")
+#set heading(numbering: "1.1")
+
+#align(center)[
+  #text(size: 17pt, weight: "bold")[عنوان المقال]
+  #v(0.4em)
+  اسم الكاتب
+]
+
+= مقدمة
+
+هذه فقرة تجريبية. المعادلة $E = m c^2$ تبقى من اليسار إلى اليمين داخل النص العربي،
+وكذلك الكلمات الأجنبية مثل #text(dir: ltr, lang: "en")[Typst].
+
+$ integral_0^1 x^2 dif x = 1/3 $
+
+= الخاتمة
+
+اكتب هنا.
+`;
+
+const HEBREW = `// Hebrew article, right to left. Built-in Typst only, compiles offline.
+{{FONT_NOTE}}#set page(paper: "a4", margin: 2.5cm, numbering: "1")
+#set par(justify: true, leading: 0.7em)
+#set text(font: {{FONT}}, size: 12pt, lang: "he")
+#set heading(numbering: "1.1")
+
+#align(center)[
+  #text(size: 17pt, weight: "bold")[כותרת המאמר]
+  #v(0.4em)
+  שם המחבר
+]
+
+= מבוא
+
+זוהי פסקה לדוגמה. המשוואה $E = m c^2$ נשארת משמאל לימין בתוך הטקסט העברי,
+וכך גם מילים לועזיות כמו #text(dir: ltr, lang: "en")[Typst].
+
+$ integral_0^1 x^2 dif x = 1/3 $
+
+= סיכום
+
+כתבו כאן.
+`;
+
 const REFS = `@article{source,
   title = {An Example Reference},
   author = {Curie, Marie},
@@ -412,6 +485,22 @@ export const BUILTIN_TEMPLATES: BuiltinTemplate[] = [
       { path: 'lapreprint.typ', content: LAPREPRINT_LIB },
       { path: 'refs.bib', content: REFS, keepExisting: true },
     ],
+  },
+  {
+    id: 'arabic',
+    name: 'Arabic article (right to left)',
+    description: 'Single-column article in Arabic, with maths and Latin words kept left to right. Picks an Arabic font installed here.',
+    entry: 'article-ar.typ',
+    script: { lang: 'ar', latin: 'New Computer Modern' },
+    files: [{ path: 'article-ar.typ', content: ARABIC }],
+  },
+  {
+    id: 'hebrew',
+    name: 'Hebrew article (right to left)',
+    description: 'Single-column article in Hebrew, with maths and Latin words kept left to right. Picks a Hebrew font installed here.',
+    entry: 'article-he.typ',
+    script: { lang: 'he', latin: 'New Computer Modern' },
+    files: [{ path: 'article-he.typ', content: HEBREW }],
   },
   {
     id: 'letter',

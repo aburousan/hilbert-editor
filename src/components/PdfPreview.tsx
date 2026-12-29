@@ -5,6 +5,7 @@ import { bestMatch, tokenizeRenderedText, wordAtOffset, type SyncPayload } from 
 import { MAX_PDF_PAGE_WORD_INDEXES } from '../performanceLimits';
 import { keys } from '../keys';
 import { createPdfTextCache } from '../pdfTextCache';
+import { findAll, foldQuery, hasMarks } from '../findText';
 
 export type PdfHandle = {
   revealSource(p: SyncPayload): Promise<boolean>;
@@ -421,6 +422,18 @@ function PdfPreview(
   // then double-click-to-source lands on the wrong word.
   const textPassRef = useRef(0);
   const textCacheRef = useRef(createPdfTextCache());
+  // Search in the preview. A new document or a new zoom throws the text layers
+  // away and the highlights with them, so the search runs again on its own.
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findInfo, setFindInfo] = useState({ count: 0, index: -1, busy: false });
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findRef = useRef({
+    query: '', open: false, run: 0, index: -1,
+    hits: [] as { page: number; marks: HTMLElement[] }[],
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+  });
+  const findAgainRef = useRef<() => void>(() => {});
 
   // Build one page's transparent text layer at the current scale. This is what
   // cursor↔PDF sync reads, and what lets a word be selected off the page.
@@ -493,6 +506,7 @@ function PdfPreview(
   // and let the observer put back the ones actually in view.
   const invalidateTextLayers = () => {
     textPassRef.current++;
+    findAgainRef.current();
     documentWordIndexRef.current = null;
     pageWordIndexesRef.current.clear();
     for (const slot of slotsRef.current) {
@@ -955,6 +969,245 @@ function PdfPreview(
     if (d) { try { d.destroy(); } catch {} }
   }, []);
 
+  // One page's text as the text layer holds it, with where each character is.
+  // pdf.js lays a page's text out as many spans; between two of them a space
+  // goes in when a line ends (pdf.js puts a <br> there) or when there is a
+  // visible gap, so words on either side of a span boundary are not run together.
+  //
+  // A letter carrying vowel marks can arrive as a span of its own, out of
+  // order: Typst draws the shin of שָׁלוֹם with its two points as one cluster,
+  // and pdf.js lists it after the rest of the line, marks first. Such a span —
+  // one letter and its marks — is put back where it sits on the page, next to
+  // the character it touches, so the word reads whole again. Only such spans:
+  // the test is cheap and leaves every other page untouched.
+  type Piece = { node: Text; start: number; from: number; length: number };
+  const pageText = (textDiv: HTMLElement) => {
+    type Item = { node: Text; box: DOMRect; broke: boolean; inserts: { at: number; item: Item }[]; attached: boolean };
+    const items: Item[] = [];
+    const walker = document.createTreeWalker(textDiv, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let broke = false;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) { if ((n as Element).tagName === 'BR') broke = true; continue; }
+      const node = n as Text;
+      if (!node.data) continue;
+      const box = node.parentElement?.getBoundingClientRect();
+      if (!box) continue;
+      items.push({ node, box, broke, inserts: [], attached: false });
+      broke = false;
+    }
+    const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
+    const charBoxes = new Map<Item, DOMRect[]>();
+    const boxesOf = (item: Item) => {
+      let list = charBoxes.get(item);
+      if (!list) {
+        list = [];
+        const r = document.createRange();
+        for (let i = 0; i < item.node.data.length; i++) {
+          r.setStart(item.node, i); r.setEnd(item.node, i + 1);
+          list.push(r.getBoundingClientRect());
+        }
+        charBoxes.set(item, list);
+      }
+      return list;
+    };
+    for (const item of items) {
+      // Only a letter that carries marks. A bare one-letter span is usually a
+      // maths variable — Typst draws the x of `where $x$ is` on its own — and
+      // moving that into the next word would make the text read `wherex`.
+      const letters = foldQuery(item.node.data);
+      if ([...letters].length !== 1 || item.node.data.length > 8 || !hasMarks(item.node.data)) continue;
+      const rtl = RTL.test(item.node.data);
+      const h = Math.max(1, item.box.height);
+      let best: { host: Item; at: number; d: number } | null = null;
+      for (const host of items) {
+        if (host === item || host.attached || [...foldQuery(host.node.data)].length < 2) continue;
+        const overlap = Math.min(host.box.bottom, item.box.bottom) - Math.max(host.box.top, item.box.top);
+        if (overlap < 0.5 * Math.min(h, host.box.height)) continue;
+        const boxes = boxesOf(host);
+        for (let k = 0; k <= boxes.length; k++) {
+          // The letter goes before character k: in right-to-left text that
+          // character is just to the letter's left, in left-to-right text just
+          // to its right. k at the end means after the last character.
+          const ref = boxes[Math.min(k, boxes.length - 1)];
+          if (!ref || !ref.width) continue;
+          const d = k < boxes.length
+            ? (rtl ? Math.abs(ref.right - item.box.left) : Math.abs(ref.left - item.box.right))
+            : (rtl ? Math.abs(item.box.right - ref.left) : Math.abs(item.box.left - ref.right));
+          // pdf.js stretches each span to its width on the page, so the edges
+          // of neighbours drift apart by a few pixels; 0.6 of the line height
+          // (8 px at 13 px) covers that without reaching the next word.
+          if (d < 0.6 * h && (!best || d < best.d)) best = { host, at: k, d };
+        }
+      }
+      if (best) { best.host.inserts.push({ at: best.at, item }); item.attached = true; }
+    }
+    let text = '';
+    const pieces: Piece[] = [];
+    let last: DOMRect | null = null;
+    const emit = (node: Text, from: number, length: number) => {
+      if (length <= 0) return;
+      pieces.push({ node, start: text.length, from, length });
+      text += node.data.slice(from, from + length);
+    };
+    for (const item of items) {
+      if (item.attached) continue;
+      const box = item.box;
+      if (text && !/\s$/.test(text) && !/^\s/.test(item.node.data)) {
+        let gap = item.broke;
+        if (!gap && last) {
+          const h = Math.max(1, Math.min(last.height, box.height));
+          const apart = Math.max(box.left - last.right, last.left - box.right);
+          gap = Math.abs(box.top - last.top) > h * 0.5 || apart > h * 0.15;
+        }
+        if (gap) text += ' ';
+      }
+      let at = 0;
+      for (const ins of [...item.inserts].sort((a, b) => a.at - b.at)) {
+        emit(item.node, at, ins.at - at);
+        emit(ins.item.node, 0, ins.item.node.data.length);
+        at = ins.at;
+      }
+      emit(item.node, at, item.node.data.length - at);
+      last = box;
+    }
+    return { text, pieces };
+  };
+  // The page rectangles of characters [start, end) of pageText(). Measured
+  // piece by piece: a letter put back into its word lives in another span, and
+  // one DOM range across the two would run the wrong way.
+  const rectsFor = (pieces: Piece[], start: number, end: number) => {
+    const out: DOMRect[] = [];
+    const r = document.createRange();
+    for (const p of pieces) {
+      const a = Math.max(start, p.start), b = Math.min(end, p.start + p.length);
+      if (a >= b) continue;
+      r.setStart(p.node, p.from + (a - p.start));
+      r.setEnd(p.node, p.from + (b - p.start));
+      for (const box of r.getClientRects()) out.push(box);
+    }
+    return out;
+  };
+
+  const clearFindMarks = () => {
+    for (const hit of findRef.current.hits) for (const m of hit.marks) m.remove();
+    findRef.current.hits = [];
+    findRef.current.index = -1;
+  };
+
+  const showHit = (index: number, scroll: boolean) => {
+    const f = findRef.current;
+    if (!f.hits.length) return;
+    const i = ((index % f.hits.length) + f.hits.length) % f.hits.length;
+    f.hits[f.index]?.marks.forEach(m => m.classList.remove('current'));
+    f.index = i;
+    const hit = f.hits[i];
+    hit.marks.forEach(m => m.classList.add('current'));
+    setFindInfo({ count: f.hits.length, index: i, busy: false });
+    const scrollEl = scrollRef.current;
+    const mark = hit.marks[0];
+    if (!scroll || !scrollEl || !mark) return;
+    const box = mark.getBoundingClientRect();
+    const view = scrollEl.getBoundingClientRect();
+    if (box.top < view.top + 40 || box.bottom > view.bottom - 40) {
+      scrollEl.scrollTop += box.top - view.top - view.height / 3;
+    }
+    if (box.left < view.left || box.right > view.right) {
+      scrollEl.scrollLeft += box.left - view.left - view.width / 3;
+    }
+  };
+
+  const runFind = async (query: string, keep: boolean) => {
+    const f = findRef.current;
+    const run = ++f.run;
+    const was = f.index;
+    clearFindMarks();
+    if (!foldQuery(query)) { setFindInfo({ count: 0, index: -1, busy: false }); return; }
+    setFindInfo(info => ({ ...info, busy: true }));
+    const token = renderTokenRef.current;
+    await ensureAllTextLayers(token);
+    if (run !== f.run || token !== renderTokenRef.current) return;
+    const hits: { page: number; marks: HTMLElement[] }[] = [];
+    slotsRef.current.forEach((slot, p) => {
+      if (!slot.textRendered || hits.length >= 5000) return;
+      const { text, pieces } = pageText(slot.textDiv);
+      if (!pieces.length) return;
+      const found = findAll(text, query, 5000 - hits.length);
+      if (!found.length) return;
+      let layer = slot.div.querySelector<HTMLDivElement>(':scope > .pdf-find-layer');
+      if (!layer) {
+        layer = document.createElement('div');
+        layer.className = 'pdf-find-layer';
+        slot.div.appendChild(layer);
+      }
+      const origin = slot.div.getBoundingClientRect();
+      for (const [start, end] of found) {
+        const marks: HTMLElement[] = [];
+        for (const r of rectsFor(pieces, start, end)) {
+          if (r.width < 0.5 || r.height < 0.5) continue;
+          const m = document.createElement('div');
+          m.className = 'pdf-find-hit';
+          m.style.left = `${r.left - origin.left}px`;
+          m.style.top = `${r.top - origin.top}px`;
+          m.style.width = `${r.width}px`;
+          m.style.height = `${r.height}px`;
+          layer.appendChild(m);
+          marks.push(m);
+        }
+        if (marks.length) hits.push({ page: p, marks });
+      }
+    });
+    f.hits = hits;
+    if (!hits.length) { setFindInfo({ count: 0, index: -1, busy: false }); return; }
+    // A fresh search starts at the first match on or after the page in view;
+    // the same search run again after a compile stays on the match it was on.
+    let first = 0;
+    if (keep && was >= 0) first = Math.min(was, hits.length - 1);
+    else {
+      const view = scrollRef.current?.getBoundingClientRect();
+      const below = view ? hits.findIndex(h => h.marks[0].getBoundingClientRect().bottom >= view.top) : 0;
+      first = below < 0 ? 0 : below;
+    }
+    showHit(first, !keep);
+  };
+  findAgainRef.current = () => {
+    const f = findRef.current;
+    clearTimeout(f.timer);
+    if (!f.open || !foldQuery(f.query)) return;
+    f.timer = setTimeout(() => { void runFind(f.query, true); }, 250);
+  };
+
+  const openFind = () => {
+    findRef.current.open = true;
+    setFindOpen(true);
+    requestAnimationFrame(() => { findInputRef.current?.focus(); findInputRef.current?.select(); });
+  };
+  const closeFind = () => {
+    const f = findRef.current;
+    f.open = false;
+    f.run++;
+    clearTimeout(f.timer);
+    clearFindMarks();
+    setFindOpen(false);
+    setFindInfo({ count: 0, index: -1, busy: false });
+  };
+  const onFindInput = (value: string) => {
+    setFindQuery(value);
+    const f = findRef.current;
+    f.query = value;
+    clearTimeout(f.timer);
+    f.timer = setTimeout(() => { void runFind(value, false); }, 150);
+  };
+  const onPreviewKey = (e: React.KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      e.stopPropagation();
+      openFind();
+    } else if (e.key === 'Escape' && findRef.current.open) {
+      e.preventDefault();
+      closeFind();
+    }
+  };
+
   // Highlight a span for ~1.4s (forward-sync landing flash).
   const flashSpan = (span: HTMLElement) => {
     document.querySelectorAll('.sync-flash-pdf').forEach((e) => e.classList.remove('sync-flash-pdf'));
@@ -1241,7 +1494,7 @@ function PdfPreview(
   const selValue = isFit ? 'fit' : String(curPct);
 
   return (
-    <div className={`pdf-wrap ${dark ? 'pdf-dark' : ''}`}>
+    <div className={`pdf-wrap ${dark ? 'pdf-dark' : ''}`} onKeyDown={onPreviewKey}>
       <div className="pdf-toolbar">
         {pageInfo && (
           <span className="pdf-pagesize" title={`Page size of the rendered PDF · ${Math.round(pageInfo.w)} × ${Math.round(pageInfo.h)} pt`}>
@@ -1255,6 +1508,10 @@ function PdfPreview(
           return next;
         })} title="Toggle dark PDF" style={{ marginRight: 'auto' }}>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+        </button>
+        <button className={`pdf-btn pdf-btn-icon ${findOpen ? 'active' : ''}`} onClick={() => (findOpen ? closeFind() : openFind())}
+          title={`Search the PDF (${keys('⌘F')} while the preview has focus)`} aria-label="Search the PDF">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
         </button>
         <button className="pdf-btn" onClick={() => setZoom(Math.max(zoomFactor / 1.15, 0.25))} title="Zoom out">−</button>
         <select className="pdf-zoom-select" value={selValue} title={`Zoom (100% = fit width) — Ctrl/${keys('⌘')} + scroll over the page also zooms`}
@@ -1271,7 +1528,24 @@ function PdfPreview(
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
         </button>
       </div>
-      <div className="pdf-scroll" ref={scrollRef} onDoubleClick={handleDblClick}
+      {findOpen && (
+        <div className="pdf-find-bar">
+          <input ref={findInputRef} dir="auto" value={findQuery} placeholder="Search the PDF" spellCheck={false}
+            aria-label="Search the PDF"
+            onChange={e => onFindInput(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') { e.preventDefault(); showHit(findRef.current.index + (e.shiftKey ? -1 : 1), true); }
+              else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeFind(); }
+            }} />
+          <span className="pdf-find-count" aria-live="polite">
+            {findInfo.busy ? '…' : !foldQuery(findQuery) ? '' : findInfo.count ? `${findInfo.index + 1} of ${findInfo.count}` : 'No matches'}
+          </span>
+          <button className="pdf-btn" disabled={!findInfo.count} onClick={() => showHit(findRef.current.index - 1, true)} title="Previous match (⇧Enter)" aria-label="Previous match">↑</button>
+          <button className="pdf-btn" disabled={!findInfo.count} onClick={() => showHit(findRef.current.index + 1, true)} title="Next match (Enter)" aria-label="Next match">↓</button>
+          <button className="pdf-btn" onClick={closeFind} title="Close (Esc)" aria-label="Close search">×</button>
+        </div>
+      )}
+      <div className="pdf-scroll" ref={scrollRef} onDoubleClick={handleDblClick} tabIndex={-1}
         onPointerMove={() => { if (settleRef.current) settleNow(); }} onPointerDown={settleNow} title={`Double-click a word to jump to it in the source · Ctrl/${keys('⌘')} + scroll to zoom`}>
         <div className="pdf-pages" ref={pagesRef} />
       </div>

@@ -6,6 +6,7 @@ import {
   escapeTypstString,
   findTextRules,
   isRtlLanguage,
+  RTL_FONTS,
   namedArgument,
   setNamedArgument,
   unquoteTypstString,
@@ -20,27 +21,26 @@ const KNOWN_FONTS = [
   'Times New Roman',
 ];
 
-// Typst's default families have no Arabic glyphs of their own, so a document
-// that keeps them falls through to whatever the system offers — and on a plain
-// Linux install that is a font with the letters but no joining rules, which
-// prints every Arabic letter in its isolated form. Measured on Ubuntu 22.04:
-// New Computer Modern comes out disconnected, DejaVu Sans and the Kacst
-// families come out properly joined. Hebrew has no joining to get wrong, so it
-// survives the same fallback; these are still better shapes for it.
-//
-// Ordered best first, and the last few are the ones that tend to be present
-// when nothing else is.
-const RTL_FONTS: Record<string, string[]> = {
-  ar: ['Noto Naskh Arabic', 'Amiri', 'Scheherazade New', 'Geeza Pro', 'KacstOne', 'KacstNaskh', 'FreeSerif', 'DejaVu Sans'],
-  fa: ['Noto Naskh Arabic', 'Vazirmatn', 'Amiri', 'Geeza Pro', 'KacstFarsi', 'FreeSerif', 'DejaVu Sans'],
-  ur: ['Noto Nastaliq Urdu', 'Jameel Noori Nastaleeq', 'Noto Naskh Arabic', 'FreeSerif', 'DejaVu Sans'],
-  ps: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
-  sd: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
-  ug: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
-  he: ['Noto Sans Hebrew', 'David CLM', 'Arial Hebrew', 'FreeSerif', 'DejaVu Sans'],
-  yi: ['Noto Sans Hebrew', 'Arial Hebrew', 'FreeSerif', 'DejaVu Sans'],
-  dv: ['Noto Sans Thaana', 'MV Boli'],
-};
+
+// The font field holds one family or several, separated by commas; several
+// become a Typst fallback list, `font: ("New Computer Modern", "Amiri")`, so
+// Latin text keeps the first and Arabic or Hebrew letters come from the next
+// one that has them. Font family names have no commas of their own.
+const fontNames = (field: string) => field.split(',').map(f => f.trim()).filter(Boolean);
+function fontField(value: string | null): string | null {
+  if (!value) return null;
+  const v = value.trim();
+  if (v.startsWith('(')) {
+    const names = [...v.matchAll(/"((?:\\.|[^"\\])*)"/g)].map(m => unquoteTypstString(`"${m[1]}"`) ?? m[1]);
+    return names.length ? names.join(', ') : null;
+  }
+  return unquoteTypstString(v);
+}
+function fontCode(field: string): string {
+  const names = fontNames(field);
+  if (names.length <= 1) return `"${escapeTypstString(names[0] || 'New Computer Modern')}"`;
+  return `(${names.map(n => `"${escapeTypstString(n)}"`).join(', ')})`;
+}
 
 function detectedTextSettings(source: string) {
   let fontValue: string | null = null;
@@ -51,7 +51,7 @@ function detectedTextSettings(source: string) {
   }
   const sizeMatch = sizeValue?.match(/^(\d+(?:\.\d+)?)pt$/);
   return {
-    fontFamily: unquoteTypstString(fontValue) ?? 'New Computer Modern',
+    fontFamily: fontField(fontValue) ?? 'New Computer Modern',
     fontSize: sizeMatch ? sizeMatch[1] : '11',
   };
 }
@@ -86,7 +86,11 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
   // what decides if the font warning below is worth showing.
   const rtl = dir === 'rtl' || (dir === 'auto' && isRtlLanguage(lang));
   const scriptFonts = RTL_FONTS[lang.trim().toLowerCase().split(/[-_]/)[0]] || [];
-  const fontLooksLatin = KNOWN_FONTS.includes(fontFamily.trim());
+  const chosen = fontNames(fontFamily);
+  // Latin-only when every family listed is one of those, with nothing after
+  // them for the script to fall back on.
+  const fontLooksLatin = chosen.length > 0 && chosen.every(f => KNOWN_FONTS.includes(f));
+  const missing = installed ? chosen.filter(f => !installed.includes(f) && !KNOWN_FONTS.includes(f)) : [];
   const has = (name: string) => !installed || installed.includes(name);
   // The best candidate that is really here. Before the list arrives this is
   // simply the best candidate, which is the old behaviour.
@@ -96,7 +100,7 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
     if (!editorRef.current || !monaco) return;
     const model = editorRef.current.getModel?.();
     if (!model) return;
-    const family = fontFamily.trim() || 'New Computer Modern';
+    const family = fontCode(fontFamily);
     const size = Math.min(144, Math.max(1, Number(fontSize) || 11));
     const code = model.getValue();
     const edits: { range: any, text: string, forceMoveMarkers: boolean }[] = [];
@@ -118,7 +122,7 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
         current.body = setNamedArgument(current.body, name, value);
         replacements.set(rule.start, current);
       };
-      replaceArgument(fontRule || fallbackRule, 'font', `"${escapeTypstString(family)}"`);
+      replaceArgument(fontRule || fallbackRule, 'font', family);
       replaceArgument(sizeRule || fallbackRule, 'size', `${size}pt`);
       replaceArgument(ruleWith('lang') || fallbackRule, 'lang', langValue);
       // A dir already in the file has to be revisited even when the answer is
@@ -133,7 +137,7 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
         });
       }
     } else {
-      const args = [`font: "${escapeTypstString(family)}"`, `size: ${size}pt`, `lang: ${langValue}`];
+      const args = [`font: ${family}`, `size: ${size}pt`, `lang: ${langValue}`];
       if (dirValue) args.push(`dir: ${dirValue}`);
       edits.push({
         range: new monaco.Range(1, 1, 1, 1),
@@ -164,7 +168,7 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
         <div className="modal-body">
           <div className="form-row">
             <label className="form-field">
-              <span>Font family</span>
+              <span>Font family <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>(several, with commas, fall back in order)</span></span>
               <input list="document-font-families" value={fontFamily} onChange={e => setFontFamily(e.target.value)} />
               <datalist id="document-font-families">
                 {[...new Set([...scriptFonts.filter(has), ...KNOWN_FONTS.filter(has), ...(installed || [])])]
@@ -201,18 +205,23 @@ export default function EditSettings({ onClose, editorRef, monaco }: { onClose: 
 
           {rtl && fontLooksLatin && scriptFonts.length > 0 && (
             <div className="form-hint" style={{ color: '#f59e0b' }}>
-              <b>{fontFamily.trim()}</b> has no glyphs for this script, so the PDF falls back to whatever the system
+              <b>{chosen.join(', ')}</b> has no glyphs for this script, so the PDF falls back to whatever the system
               offers — which for Arabic script is usually a font that prints every letter on its own instead of
               joining them up.{' '}
               {suggestion
-                ? <>Try <b>{suggestion}</b> instead.</>
+                ? <>Add <b>{suggestion}</b> after it, so Latin text and maths keep {chosen[0]} and the script comes
+                  from {suggestion}:{' '}
+                  <button type="button" className="btn-ghost" style={{ padding: '1px 8px' }}
+                    onClick={() => setFontFamily([...chosen, suggestion].join(', '))}>Add {suggestion}</button>{' '}
+                  <button type="button" className="btn-ghost" style={{ padding: '1px 8px' }}
+                    onClick={() => setFontFamily(suggestion)}>Use {suggestion} only</button></>
                 : <>None of the fonts this script needs is installed here; add one (<b>{scriptFonts[0]}</b> is a
                   good choice) or import a font under File → Import Font.</>}
             </div>
           )}
-          {installed && fontFamily.trim() && !installed.includes(fontFamily.trim()) && !fontLooksLatin && (
+          {missing.length > 0 && (
             <div className="form-hint" style={{ color: '#f59e0b' }}>
-              No font called <b>{fontFamily.trim()}</b> is installed on this machine, so Typst will quietly use
+              No font called <b>{missing.join(', ')}</b> is installed on this machine, so Typst will quietly use
               something else.
             </div>
           )}

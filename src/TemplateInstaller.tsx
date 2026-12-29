@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import './PackageInstaller.css';
 
 interface Template { name: string; version: string; description: string; authors: string[]; }
@@ -11,7 +11,7 @@ interface TemplateInstallerProps {
 
 import { API } from './api';
 import { notify } from './notify';
-import { BUILTIN_TEMPLATES, type BuiltinTemplate } from './builtinTemplates';
+import { BUILTIN_TEMPLATES, resolveTemplate, type BuiltinTemplate } from './builtinTemplates';
 
 export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmAction }: TemplateInstallerProps) {
   const [query, setQuery] = useState('');
@@ -20,6 +20,21 @@ export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmActi
   const [initialLoading, setInitialLoading] = useState(true);
   const [selected, setSelected] = useState<Template | null>(null);
   const [selBuiltin, setSelBuiltin] = useState<BuiltinTemplate | null>(null);
+  // Font families this computer has, for templates in scripts the built-in
+  // fonts lack. Null until known.
+  const [installedFonts, setInstalledFonts] = useState<string[] | null>(null);
+  useEffect(() => {
+    let dropped = false;
+    fetch(`${API}/fonts`).then(r => r.json())
+      .then(d => { if (!dropped) setInstalledFonts(Array.isArray(d?.families) && d.available ? d.families : []); })
+      .catch(() => { if (!dropped) setInstalledFonts([]); });
+    return () => { dropped = true; };
+  }, []);
+  const builtin = useMemo(() => {
+    if (!selBuiltin) return null;
+    if (selBuiltin.script && installedFonts === null) return null;   // wait for the font list
+    return resolveTemplate(selBuiltin, installedFonts);
+  }, [selBuiltin, installedFonts]);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<'idle' | 'loading' | 'error'>('idle');
 
@@ -56,14 +71,14 @@ export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmActi
 
   // Same one-page preview for a built-in, rendered from the files we ship.
   useEffect(() => {
-    if (!selBuiltin) return;
+    if (!builtin) return;
     let cancelled = false;
     setPreviewState('loading'); setPreviewUrl(null);
     (async () => {
       try {
         const res = await fetch(`${API}/template/render-preview`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ entry: selBuiltin.entry, files: selBuiltin.files.map(f => ({ path: f.path, content: f.content })) }),
+          body: JSON.stringify({ entry: builtin.entry, files: builtin.files.map(f => ({ path: f.path, content: f.content })) }),
         });
         if (cancelled) return;
         if (!res.ok) { setPreviewState('error'); return; }
@@ -74,7 +89,7 @@ export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmActi
       } catch { if (!cancelled) setPreviewState('error'); }
     })();
     return () => { cancelled = true; };
-  }, [selBuiltin]);
+  }, [builtin]);
 
   // Revoke the previous preview blob URL when it changes or the modal closes —
   // the cleanup captures the prior value, so browsing templates doesn't pile up
@@ -175,7 +190,7 @@ export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmActi
                 {selBuiltin ? 'Could not render this preview.' : 'No preview (this template needs extra files or fonts).'}
                 <div style={{ marginTop: 12 }}>
                   {selBuiltin
-                    ? <button className="btn-primary" onClick={() => onUseBuiltin(selBuiltin)}>Use “{selBuiltin.name}” anyway</button>
+                    ? <button className="btn-primary" onClick={() => onUseBuiltin(builtin ?? resolveTemplate(selBuiltin, installedFonts))}>Use “{selBuiltin.name}” anyway</button>
                     : <button className="btn-primary" onClick={() => handleInitTemplate(selected!)} disabled={loading}>Use “{selected!.name}” anyway</button>}
                 </div>
               </div>
@@ -183,7 +198,7 @@ export function TemplateInstaller({ onInsert, onUseBuiltin, onClose, confirmActi
               <>
                 <img src={previewUrl} alt={`${(selBuiltin || selected)!.name} preview`} className="template-thumb" />
                 {selBuiltin
-                  ? <button className="btn-primary" style={{ margin: '12px auto 0' }} onClick={() => onUseBuiltin(selBuiltin)}>Use “{selBuiltin.name}”</button>
+                  ? <button className="btn-primary" style={{ margin: '12px auto 0' }} onClick={() => onUseBuiltin(builtin ?? resolveTemplate(selBuiltin, installedFonts))}>Use “{selBuiltin.name}”</button>
                   : <button className="btn-primary" style={{ margin: '12px auto 0' }} onClick={() => handleInitTemplate(selected!)} disabled={loading}>Use “{selected!.name}”</button>}
               </>
             ) : null}

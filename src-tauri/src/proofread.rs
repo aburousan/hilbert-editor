@@ -204,7 +204,10 @@ fn base_lang(code: &str) -> String {
 fn declared_encoding(aff: &[u8]) -> Option<String> {
     aff.split(|b| *b == b'\n').take(40).find_map(|line| {
         let line = String::from_utf8_lossy(line);
-        line.strip_prefix("SET ").map(|rest| rest.trim().to_string()).filter(|s| !s.is_empty())
+        // `SET UTF-8`, or with a tab, as the Urdu add-on writes it.
+        let line = line.trim_start_matches('\u{feff}');
+        line.strip_prefix("SET").filter(|rest| rest.starts_with([' ', '\t']))
+            .map(|rest| rest.trim().to_string()).filter(|s| !s.is_empty())
     })
 }
 
@@ -222,7 +225,9 @@ fn decode_hunspell(bytes: &[u8], label: Option<&str>, what: &str) -> Result<Stri
         Some(e) if e != encoding_rs::UTF_8 => e,
         // Nothing declared, or UTF-8 declared: take it at its word, and fall
         // back to Latin-1 for the few files that lie about it.
-        _ => match std::str::from_utf8(bytes) {
+        // A byte-order mark is dropped: the Urdu word list starts with one,
+        // and left in it sits in front of the word count on the first line.
+        _ => match std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)) {
             Ok(text) => return Ok(text.to_string()),
             Err(_) => encoding_rs::WINDOWS_1252,
         },
@@ -232,6 +237,151 @@ fn decode_hunspell(bytes: &[u8], label: Option<&str>, what: &str) -> Result<Stri
         return Err(format!("{what} is not valid {}", enc.name()));
     }
     Ok(text.into_owned())
+}
+
+/// The words to spell-check, as character spans of the document's source.
+///
+/// Harper's lexer knows Latin-script words only. Every letter of any other
+/// script — Hebrew, Arabic, Greek, Cyrillic, Devanagari — comes out as a
+/// one-character "unlintable" token, so until this was written no word in those
+/// languages was ever checked, whatever dictionary was installed. A run of such
+/// one-letter tokens that touch each other is a word, and is put back together
+/// here. Code, maths, raw text, references and labels come out of Harper as
+/// single tokens several characters long, so they are never mistaken for one.
+///
+/// Scripts written without spaces (Chinese, Japanese, Thai, Lao, Khmer,
+/// Burmese) are left out: a run there is a phrase, not a word, and a Hunspell
+/// list would mark all of it.
+fn spelling_words(doc: &Document) -> Vec<(usize, usize)> {
+    let src = doc.get_source();
+    let mut out = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    let flush = |run: &mut Option<(usize, usize)>, out: &mut Vec<(usize, usize)>| {
+        if let Some((s, mut e)) = run.take() {
+            while e > s && is_joiner(src[e - 1]) {
+                e -= 1;
+            }
+            if e > s {
+                out.push((s, e));
+            }
+        }
+    };
+    for token in doc.tokens() {
+        let (s, e) = (token.span.start, token.span.end);
+        if e > src.len() || e <= s {
+            flush(&mut run, &mut out);
+            continue;
+        }
+        if token.kind.is_word() {
+            flush(&mut run, &mut out);
+            out.push((s, e));
+            continue;
+        }
+        let c = src[s];
+        // A quote mark between two Hebrew letters is part of the word: ג'ירפה,
+        // צה"ל. That is how Hebrew is usually typed, and how the Hebrew
+        // dictionary stores such words.
+        if e == s + 1 && matches!(c, '\'' | '"' | '\u{2019}')
+            && run.is_some_and(|(_, re)| re == s && is_hebrew_letter(src[s - 1]))
+            && src.get(e).copied().is_some_and(is_hebrew_letter)
+        {
+            run = run.map(|(rs, _)| (rs, e));
+            continue;
+        }
+        let one_letter = e == s + 1
+            && matches!(token.kind, harper_core::TokenKind::Unlintable)
+            && !unspaced_script(c)
+            && (c.is_alphabetic() || unicode_normalization::char::is_combining_mark(c) || is_joiner(c));
+        if !one_letter {
+            flush(&mut run, &mut out);
+            continue;
+        }
+        match run {
+            Some((rs, re)) if re == s => run = Some((rs, e)),
+            _ => {
+                flush(&mut run, &mut out);
+                // A joiner or a mark cannot start a word.
+                if c.is_alphabetic() {
+                    run = Some((s, e));
+                }
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+fn is_hebrew_letter(c: char) -> bool {
+    ('\u{05d0}'..='\u{05ea}').contains(&c)
+}
+
+/// Whether the dictionary knows `word`, allowing for the Hebrew geresh and
+/// gershayim (׳ ״) and the typographic apostrophe: dictionaries list such words
+/// with the plain ' and " that keyboards type, so צה״ל is looked up as צה"ל.
+fn spelled_right(dict: &SpellDict, word: &str) -> bool {
+    if dict.check(word) {
+        return true;
+    }
+    if !word.contains(['\u{05f3}', '\u{05f4}', '\u{2019}']) {
+        return false;
+    }
+    let plain: String = word.chars().map(|c| match c {
+        '\u{05f3}' | '\u{2019}' => '\'',
+        '\u{05f4}' => '"',
+        c => c,
+    }).collect();
+    dict.check(&plain)
+}
+
+/// Characters that sit inside a word without being letters: the zero-width
+/// non-joiner Persian and Urdu write between parts of a word, and the Hebrew
+/// geresh and gershayim of abbreviations such as צה״ל.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{05f3}' | '\u{05f4}')
+}
+
+fn unspaced_script(c: char) -> bool {
+    matches!(c as u32,
+        0x0E00..=0x0EFF      // Thai, Lao
+        | 0x1000..=0x109F    // Myanmar
+        | 0x1780..=0x17FF    // Khmer
+        | 0x3040..=0x30FF    // Hiragana, Katakana
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF) // Han
+}
+
+/// The affix file with each table's heading count set to the rows that really
+/// follow it. A table is a heading `KEY n` and then lines that start with the
+/// same KEY; the Yiddish dictionary's `REP 18` heads nineteen of them, and the
+/// nineteenth was being read as a second heading with a word for its count.
+/// Prefix and suffix groups (`PFX`/`SFX`) carry more than a count in their
+/// heading and are left alone.
+fn recount_tables(aff: &str) -> String {
+    const TABLES: &[&str] = &["REP", "MAP", "ICONV", "OCONV", "PHONE", "BREAK", "AF", "AM", "COMPOUNDRULE", "CHECKCOMPOUNDPATTERN"];
+    let lines: Vec<&str> = aff.lines().collect();
+    let key_of = |line: &str| line.split_whitespace().next().map(str::to_string);
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let mut words = line.split_whitespace();
+        let key = words.next().unwrap_or("");
+        let is_heading = TABLES.contains(&key)
+            && words.next().is_some_and(|n| n.parse::<usize>().is_ok())
+            && words.next().is_none();
+        if !is_heading {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        let rows = lines[i + 1..].iter().take_while(|l| key_of(l).as_deref() == Some(key)).count();
+        let sep = if line.contains('\t') { "\t" } else { " " };
+        out.push(format!("{key}{sep}{rows}"));
+        out.extend(lines[i + 1..i + 1 + rows].iter().map(|l| l.to_string()));
+        i += 1 + rows;
+    }
+    let mut joined = out.join("\n");
+    if aff.ends_with('\n') { joined.push('\n'); }
+    joined
 }
 
 /// A parsed dictionary, loaded on first use and kept.
@@ -251,7 +401,14 @@ fn dictionary(code: &str) -> Option<Arc<SpellDict>> {
             let aff = decode_hunspell(&aff_bytes, label.as_deref(), "the affix file")?;
             let dic_bytes = read(base.with_extension("dic"))?;
             let dic = decode_hunspell(&dic_bytes, label.as_deref(), "the word list")?;
-            SpellDict::new(&aff, &dic).map_err(|e| e.to_string())
+            SpellDict::new(&aff, &dic).or_else(|first| {
+                // Hunspell forgives a table whose heading miscounts its rows;
+                // spellbook does not. Only a file that has just failed is
+                // repaired, so dictionaries that load as they are stay untouched.
+                let fixed = recount_tables(&aff);
+                if fixed == aff { return Err(first.to_string()); }
+                SpellDict::new(&fixed, &dic).map_err(|_| first.to_string())
+            })
         })
     };
     let slot = match parsed {
@@ -576,11 +733,7 @@ fn lint_piece(text: &str, how: &Reading) -> Vec<Issue> {
     // lazily by the client via `suggest_words` and left empty on this pass. That
     // keeps lint latency independent of how many misspellings a document has.
     if let Some(dict) = how.dictionary.as_deref().and_then(dictionary) {
-        for token in doc.tokens() {
-            if !token.kind.is_word() {
-                continue;
-            }
-            let (s, e) = (token.span.start, token.span.end);
+        for (s, e) in spelling_words(&doc) {
             if e > source.len() || e <= s {
                 continue;
             }
@@ -597,7 +750,7 @@ fn lint_piece(text: &str, how: &Reading) -> Vec<Issue> {
             if is_shouted(&word) || is_camel_case(&word) {
                 continue;
             }
-            if dict.check(&word) || ignored.contains(&word.to_lowercase()) {
+            if spelled_right(&dict, &word) || ignored.contains(&word.to_lowercase()) {
                 continue;
             }
             spelled.insert((s, e));
@@ -761,12 +914,15 @@ pub fn add_ignored_word(word: &str, lang: &str) {
 }
 
 /// Written entirely in capitals — an acronym, a unit symbol, an instrument
-/// name. Two letters and up, so "I" and "A" stay ordinary words.
+/// name. Two letters and up, so "I" and "A" stay ordinary words. Every letter
+/// must be a capital, not merely "not lowercase": Arabic, Hebrew and other
+/// scripts have no case at all, and testing for lowercase alone made every one
+/// of their words look like an acronym, so none was ever checked.
 fn is_shouted(word: &str) -> bool {
     let mut letters = 0;
     for c in word.chars() {
         if c.is_alphabetic() {
-            if c.is_lowercase() {
+            if !c.is_uppercase() {
                 return false;
             }
             letters += 1;
@@ -1163,6 +1319,78 @@ Final paragraph mentioning teh same typo twice, teh same typo.
             && text[*f..*t].starts_with("```")));
         assert!(cuts.iter().any(|(f, t)| text[*f..*t].starts_with('$')
             && text[*f..*t].contains("  b")));
+    }
+}
+
+
+#[cfg(test)]
+mod spelling_words_tests {
+    use super::spelling_words;
+    use harper_core::Document;
+    use harper_typst::Typst;
+
+    fn words(text: &str) -> Vec<String> {
+        let doc = Document::new_curated(text, &Typst);
+        let src = doc.get_source().to_vec();
+        spelling_words(&doc).into_iter().map(|(s, e)| src[s..e].iter().collect()).collect()
+    }
+
+    #[test]
+    fn words_in_other_scripts_are_whole() {
+        assert_eq!(words("שָׁלוֹם עולם"), ["שָׁלוֹם", "עולם"]);
+        assert_eq!(words("مرحبا بالعالم"), ["مرحبا", "بالعالم"]);
+        assert_eq!(words("می\u{200c}خواهم"), ["می\u{200c}خواهم"]);
+        assert_eq!(words("Привет мир"), ["Привет", "мир"]);
+        assert_eq!(words("Ελληνικά κείμενο"), ["Ελληνικά", "κείμενο"]);
+        assert_eq!(words("नमस्ते दुनिया"), ["नमस्ते", "दुनिया"]);
+        assert_eq!(words("צה״ל"), ["צה״ל"]);
+        assert_eq!(words("צה\"ל ג'ירפה"), ["צה\"ל", "ג'ירפה"]);
+        // A quote at the end of a Hebrew word, or around one, is punctuation.
+        assert_eq!(words("\"שלום\" אמר"), ["שלום", "אמר"]);
+        assert_eq!(words("it's"), ["it's"]);
+        assert_eq!(words("helo wrold"), ["helo", "wrold"]);
+    }
+
+    #[test]
+    fn code_maths_and_unspaced_scripts_are_not_words() {
+        let found = words("שלום $alpha + x$ `raw שלום` @sec <lab> 中文句子 ภาษาไทย");
+        assert_eq!(found, ["שלום"]);
+    }
+}
+
+#[cfg(test)]
+mod recount_tests {
+    use super::recount_tables;
+
+    #[test]
+    fn a_miscounted_table_is_recounted() {
+        let aff = "SET UTF-8\nREP 2\nREP a b\nREP c d\nREP e f\n\nSFX A Y 1\nSFX A 0 s .\n";
+        assert_eq!(recount_tables(aff), "SET UTF-8\nREP 3\nREP a b\nREP c d\nREP e f\n\nSFX A Y 1\nSFX A 0 s .\n");
+    }
+
+    #[test]
+    fn a_correct_file_is_left_as_it_is() {
+        let aff = "SET UTF-8\nREP\t2\nREP\ta\tb\nREP\tc\td\nMAP 1\nMAP aá\n";
+        assert_eq!(recount_tables(aff), aff);
+    }
+}
+
+#[cfg(test)]
+mod acronym_tests {
+    use super::*;
+
+    // Acronyms are skipped by the spell checker. Words in scripts without
+    // capitals (Arabic, Hebrew, Persian) must still be checked.
+    #[test]
+    fn caseless_scripts_are_not_acronyms() {
+        assert!(is_shouted("CMB"));
+        assert!(is_shouted("NASA"));
+        assert!(!is_shouted("I"));
+        assert!(!is_shouted("LaTeX"));
+        assert!(!is_shouted("word"));
+        assert!(!is_shouted("كتاب"));   // Arabic
+        assert!(!is_shouted("שלום"));   // Hebrew
+        assert!(!is_shouted("کتاب"));   // Persian
     }
 }
 

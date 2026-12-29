@@ -4,6 +4,42 @@ Paste the current section into the GitHub release when you cut a tag.
 
 ---
 
+## 0.2.15
+
+Typewriter mode keeps the line you are writing in the middle of the editor. Right-to-left writing is much better: spell check now works for Hebrew, Arabic, Persian and other non-Latin languages, the PDF preview can be searched, Find can ignore vowel marks, and line direction flips are remembered.
+
+### Typewriter mode (issue #58)
+
+Turn on View → Typewriter Mode, or the checkbox in App Settings, and the line you are writing stays in the middle of the editor while the text scrolls past it. The first and last lines can reach the middle too. A click does not scroll, so the text never jumps away from under the pointer; the next key you press brings that line to the middle. The view also stays put when the text changes under you, from a collaborator or from another program saving the file.
+
+### Spell check for non-Latin languages
+
+Spell check never ran on Hebrew, Arabic, Persian, Greek, Russian, Hindi or any other language not written in Latin letters, even with the right dictionary installed. The checker split those words into single letters and skipped them. Words are now put back together before they are checked, vowel marks and joiners included. Hebrew words typed with ' or ", such as ג'ירפה or צה"ל, count as one word, and the proper geresh and gershayim (צה״ל) are accepted too.
+
+There are two new dictionaries in Settings → Spelling: Urdu and Yiddish. Each is saved with a note of where it came from and its licence. No free dictionary could be found for Pashto, Sindhi, Uyghur or Dhivehi.
+
+### Search in the PDF
+
+The magnifier in the preview's toolbar searches the PDF, as does Ctrl+F (⌘F on a Mac) while the preview has focus. Enter and Shift+Enter step through the matches, and Esc closes the search. Case, accents and vowel marks are ignored, so שלום finds שָׁלוֹם and cafe finds café. The search runs again by itself after each compile.
+
+### Right-to-left editing
+
+- Edit → Find Ignoring Vowel Marks finds a word with or without its marks: كتب finds كَتَبَ, and an alef finds the forms with hamza or madda.
+- A line flipped with Flip This Line keeps its direction after switching tabs, closing the project or restarting Hilbert, and moves with its line when lines are added above it in another program.
+- On a right-to-left line, Alt+← and Alt+→ (⌥ on a Mac) move by word in the direction the text runs, and on a Mac ⌘← and ⌘→ go to the visual start and end of the line.
+- New Arabic and Hebrew templates, which pick a font you have installed.
+- Document Settings offers fallback fonts for Arabic, Hebrew and other scripts.
+- File, tab and suggestion names in a right-to-left language no longer scramble the text around them.
+- The font list in Document Settings was empty when the Typst command-line tool was not installed. It now comes from Hilbert's own Typst.
+
+### Under the hood
+
+The code editor (Monaco) is updated to 0.58, along with other components. Right-to-left text in the editor still lays out correctly with the new version.
+
+Auto-update picks this release up. Grammar and spelling checks remain basic.
+
+---
+
 ## 0.2.14
 
 Grammarly and other writing tools can now check your text, through a new Plain Text View. Tabs can be pinned and closed with a middle click, folded sections stay folded, and notes such as // TODO: are coloured and collected in one list. There are also snippets for common Typst blocks and maths, as in VS Code, and you can add your own.

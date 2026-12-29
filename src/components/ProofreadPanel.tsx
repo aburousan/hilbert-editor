@@ -202,7 +202,7 @@ export default function ProofreadPanel({
                       title={many ? `Change this one (line ${here.range.startLineNumber})` : undefined}
                       style={chip}
                     >
-                      {s === '' ? 'Delete' : s}
+                      {s === '' ? 'Delete' : <bdi>{s}</bdi>}
                     </button>
                   ))}
                   {many && i.suggestions.length > 0 && (

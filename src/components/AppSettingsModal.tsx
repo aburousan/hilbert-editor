@@ -64,13 +64,14 @@ type SettingsProps = {
   hideTitleBar: boolean, onHideTitleBar: (on: boolean) => void,
   gpuDrawing: 'auto' | 'on' | 'off', onGpuDrawing: (v: 'auto' | 'on' | 'off') => void,
   tabCloseButton: 'show' | 'hover' | 'hide', onTabCloseButton: (v: 'show' | 'hover' | 'hide') => void,
+  typewriter: boolean, onTypewriter: (on: boolean) => void,
 };
 
 // The desktop app on Linux: the only place the title-bar choice means anything.
 const LINUX_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
 
-export default function AppSettingsModal({ onClose, initialTab, initialSearch, onDictionaryChange, theme, onTheme, fontSize, onFontSize, textDirection, onTextDirection, compileDelay, onCompileDelay, historyInterval, onHistoryInterval, hideTitleBar, onHideTitleBar, gpuDrawing, onGpuDrawing, tabCloseButton, onTabCloseButton }: SettingsProps) {
+export default function AppSettingsModal({ onClose, initialTab, initialSearch, onDictionaryChange, theme, onTheme, fontSize, onFontSize, textDirection, onTextDirection, compileDelay, onCompileDelay, historyInterval, onHistoryInterval, hideTitleBar, onHideTitleBar, gpuDrawing, onGpuDrawing, tabCloseButton, onTabCloseButton, typewriter, onTypewriter }: SettingsProps) {
   const saveKeys = keys('⌘S');
   const [activeTab, setActiveTab] = useState<'general' | 'spelling' | 'snippets' | 'interpreters' | 'git' | 'cloud'>(initialTab || 'general');
   const [tools, setTools] = useState<Tools | null>(null);
@@ -368,6 +369,16 @@ export default function AppSettingsModal({ onClose, initialTab, initialSearch, o
                   <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                     A middle click closes a tab in any case, and right-clicking a tab offers Close, Close Others and Pin Tab.
                     Pinned tabs stay at the left and have no close button.
+                  </span>
+                </label>
+                <label style={{ ...labelStyle, flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
+                  <input type="checkbox" checked={typewriter} onChange={e => onTypewriter(e.target.checked)} style={{ marginTop: 3 }} />
+                  <span>
+                    Typewriter mode
+                    <span style={{ display: 'block', fontSize: '12px', color: 'var(--text-muted)' }}>
+                      The line you are writing stays in the middle of the editor and the text scrolls past it.
+                      Also under View → Typewriter Mode.
+                    </span>
                   </span>
                 </label>
                 {LINUX_APP && (

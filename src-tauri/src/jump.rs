@@ -716,6 +716,19 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Every font family the compiler can use for this project, in the store's
+/// order, one entry per family, as `typst fonts` lists them.
+pub fn font_families(root: &Path) -> Vec<String> {
+    let store = font_store(&FontConfig::for_root(root, false));
+    let mut out: Vec<String> = Vec::new();
+    for (family, _) in store.book().families() {
+        if !out.iter().any(|known| known == family) {
+            out.push(family.to_string());
+        }
+    }
+    out
+}
+
 type CachedFonts = Option<(FontConfig, Arc<FontStore>)>;
 
 static FONTS: LazyLock<Mutex<CachedFonts>> = LazyLock::new(|| Mutex::new(None));

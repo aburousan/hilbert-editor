@@ -1,6 +1,6 @@
 // Snippets and quick tagged comments (issue #56).
 //
-//   node scripts/test-snippets.mjs     (needs npm run build and a backend: BIN=... or target/*/hilbert)
+//   npm run test:snippet-completions     (needs npm run build and a backend: BIN=... or target/*/hilbert)
 //
 // #fig in text expands to a figure; a plain word ("fig") brings up no snippet;
 // pdv inside $…$ expands with Tab between blanks, and is not offered outside;

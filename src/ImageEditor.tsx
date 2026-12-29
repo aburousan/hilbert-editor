@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import ReactCrop, { type Crop, type PixelCrop } from 'react-image-crop';
+import { ReactCrop, type Crop, type PixelCrop } from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
 
 export default function ImageEditor({ path, initialSrc, onSave }: { path: string, initialSrc: string, onSave: (buf: ArrayBuffer) => void }) {

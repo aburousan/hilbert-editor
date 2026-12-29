@@ -290,6 +290,36 @@ export function isRtlLanguage(code: string): boolean {
   return RTL_LANGUAGES.has(code.trim().toLowerCase().split(/[-_]/)[0]);
 }
 
+// Typst's default families have no Arabic glyphs of their own, so a document
+// that keeps them falls through to whatever the system offers — and on a plain
+// Linux install that is a font with the letters but no joining rules, which
+// prints every Arabic letter in its isolated form. Measured on Ubuntu 22.04:
+// New Computer Modern comes out disconnected, DejaVu Sans and the Kacst
+// families come out properly joined. Hebrew has no joining to get wrong, so it
+// survives the same fallback; these are still better shapes for it.
+//
+// Ordered best first, and the last few are the ones that tend to be present
+// when nothing else is.
+export const RTL_FONTS: Record<string, string[]> = {
+  ar: ['Noto Naskh Arabic', 'Amiri', 'Scheherazade New', 'Geeza Pro', 'KacstOne', 'KacstNaskh', 'FreeSerif', 'DejaVu Sans'],
+  fa: ['Noto Naskh Arabic', 'Vazirmatn', 'Amiri', 'Geeza Pro', 'KacstFarsi', 'FreeSerif', 'DejaVu Sans'],
+  ur: ['Noto Nastaliq Urdu', 'Jameel Noori Nastaleeq', 'Noto Naskh Arabic', 'FreeSerif', 'DejaVu Sans'],
+  ps: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
+  sd: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
+  ug: ['Noto Naskh Arabic', 'Geeza Pro', 'KacstOne', 'FreeSerif', 'DejaVu Sans'],
+  he: ['Noto Sans Hebrew', 'David CLM', 'Arial Hebrew', 'FreeSerif', 'DejaVu Sans'],
+  yi: ['Noto Sans Hebrew', 'Arial Hebrew', 'FreeSerif', 'DejaVu Sans'],
+  dv: ['Noto Sans Thaana', 'MV Boli'],
+};
+
+/// The best font for `lang`'s script among those installed, or null when none
+/// of them is (or the language needs none). `installed` null means not known
+/// yet, and then the first choice is given.
+export function scriptFontFor(lang: string, installed: string[] | null): string | null {
+  const choices = RTL_FONTS[lang.trim().toLowerCase().split(/[-_]/)[0]] || [];
+  return choices.find(f => !installed || installed.includes(f)) ?? null;
+}
+
 // Offered in the Document Settings picker. Typst accepts any ISO 639-1 code,
 // so this is a shortlist and not a limit — the field takes anything.
 export const DOCUMENT_LANGUAGES: { code: string, label: string }[] = [

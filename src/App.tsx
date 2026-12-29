@@ -4,13 +4,14 @@ import { exportStem } from './exportName';
 import { createLatestTask } from './latestTask';
 import { preambleInsertLine } from './preamble';
 import type { WhiteboardCommands } from './ExcalidrawEditor';
-import { keys } from './keys';
+import { IS_MAC, keys } from './keys';
+import { hasMarks, markInsensitivePattern } from './findText';
 import { THEMES, DEFAULT_THEME, isThemeId, themeInfo, themeAttribute, nextTheme, type ThemeId } from './themes';
 import { BIDI_MARKS, HAS_RTL, INVISIBLE, INVISIBLE_ALL, blockAfter, invisibleName, isolateMarks, isTextDirection, lineDirection, segmentLine, type OpenBlock, type TextDirection } from './textDirection';
 import { attachFoldMemory } from './foldMemory';
 import { allSnippetPrefs, applySnippetPrefs, commentTags, taggedCommentHead } from './snippets';
 import { attachTaggedCommentDecorations } from './taggedComments';
-import { foldsFor, pinnedPaths, renameInViews, sanitizeViews, setFolds, setPinnedPaths, type ProjectViews } from './projectViews';
+import { flipsFor, foldsFor, pinnedPaths, placeFlips, renameInViews, sanitizeViews, setFlips, setFolds, setPinnedPaths, type LineFlip, type ProjectViews } from './projectViews';
 import { allInterpreters, applyInterpreters, applyPlotFormat, embeddableInTypst, getInterpreter, getPlotFormat, PREFS_CHANGED } from './prefs';
 import Editor, { useMonaco } from '@monaco-editor/react';
 import { setupTypstLanguage, setWorkspaceImages } from './typstMonaco';
@@ -584,6 +585,17 @@ function releaseLater(url: string) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
+// The editor's space above the first line and below the last. Typewriter mode
+// widens it for as long as it is on and puts this back.
+const EDITOR_PADDING = { top: 16, bottom: 16 };
+// Cursor-move sources that mean the text changed under the caret rather than
+// the writer moving it. Monaco 0.58 says `modelChange`; older ones said `model`.
+// Undo and redo come through the same source, told apart by their reason
+// (CursorChangeReason.Undo = 5, Redo = 6), and those are the writer's own.
+const PASSIVE_CARET = new Set(['modelChange', 'model']);
+const passiveCaretMove = (e: { source: string; reason: number }) =>
+  PASSIVE_CARET.has(e.source) && e.reason !== 5 && e.reason !== 6;
+
 export default function App() {
   const editorRef = useRef<any>(null);
   const whiteboardCommandsRef = useRef<WhiteboardCommands | null>(null);
@@ -686,6 +698,9 @@ export default function App() {
   // Issue #53: the × on each tab, always, only on hover and the active tab, or never
   // (the middle button and the tab menu still close tabs).
   const [tabCloseButton, setTabCloseButton] = useState<TabCloseButton>('show');
+  // Typewriter mode (issue #58): the line being written stays in the middle of
+  // the editor and the text scrolls past it.
+  const [typewriter, setTypewriter] = useState(false);
   const [compileDelay, setCompileDelay] = useState<number>(() => {
     const saved = Number(localStorage.getItem('compile_delay'));
     // Move former defaults to the faster value once. After migration, every
@@ -1144,6 +1159,7 @@ export default function App() {
   // time this prop's identity changes, and reconfiguring mid-search makes the
   // find-match highlights flicker. Only rebuild it when the font size changes.
   const editorOptions = useMemo(() => ({
+    padding: EDITOR_PADDING,
     automaticLayout: true,
     minimap: { enabled: false },
     wordWrap: 'on' as const,
@@ -1162,11 +1178,10 @@ export default function App() {
     detectIndentation: false,
     scrollBeyondLastLine: false,
     smoothScrolling: true,
-    padding: { top: 16, bottom: 16 },
     autoClosingBrackets: 'always' as const,
     autoClosingQuotes: 'always' as const,
     bracketPairColorization: { enabled: true },
-    hover: { enabled: true, delay: 300 },
+    hover: { enabled: 'on' as const, delay: 300 },
     // Hilbert draws the right-click menu itself; Monaco's cannot cut or paste
     // inside a webview. EditorContextMenu carries the same entries.
     contextmenu: false,
@@ -1335,6 +1350,60 @@ export default function App() {
     for (const range of flipRtlRef.current?.getRanges() || []) flips.set(range.startLineNumber, 'rtl');
     return flips;
   }, []);
+  // Typewriter mode. Monaco has no such option, so it is done here: after the
+  // cursor moves, scroll so its line sits in the middle of the editor. Space
+  // above the first line and below the last, half the editor's height each,
+  // lets those lines reach the middle too. A mouse click does not scroll — the
+  // text would jump away from under the pointer — and the next key brings the
+  // line back to the middle. Nor does a cursor that moved only because the text
+  // changed under it — a collaborator typing (Monaco's source `modelChange`), or the
+  // file brought up to date after a change elsewhere, edit by edit or whole:
+  // none of these may pull the view away from whatever you are reading. Font size is in the list because the editor's
+  // own options are reapplied when it changes, padding with them.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !monaco) return;
+    const normal = EDITOR_PADDING;
+    if (!typewriter) {
+      editor.updateOptions({ padding: normal });
+      return;
+    }
+    const lineHeight = () => editor.getOption(monaco.editor.EditorOption.lineHeight) as number;
+    // Where the middle of the editor is, measured from the top of a line.
+    const offset = () => Math.max(0, Math.round(editor.getLayoutInfo().height / 2 - lineHeight() / 2));
+    let padded = -1;
+    const pad = () => {
+      const space = Math.max(normal.top, offset());
+      if (space === padded) return;
+      padded = space;
+      editor.updateOptions({ padding: { top: space, bottom: space } });
+    };
+    const centre = (smooth: boolean) => {
+      const at = editor.getPosition();
+      if (!at) return;
+      const target = Math.max(0, editor.getTopForPosition(at.lineNumber, at.column) - offset());
+      if (Math.abs(editor.getScrollTop() - target) < 1) return;
+      editor.setScrollTop(target, smooth ? monaco.editor.ScrollType.Smooth : monaco.editor.ScrollType.Immediate);
+    };
+    pad();
+    centre(false);
+    const moved = editor.onDidChangeCursorPosition((e: any) => {
+      if (e.source === 'mouse' || passiveCaretMove(e) || reconcilingRef.current || replacingRef.current) return;
+      centre(true);
+    });
+    const resized = editor.onDidLayoutChange(() => { pad(); centre(false); });
+    // After the switch has put the file's own caret back.
+    let later: ReturnType<typeof setTimeout> | undefined;
+    const switched = editor.onDidChangeModel(() => { clearTimeout(later); later = setTimeout(() => centre(false), 0); });
+    return () => {
+      clearTimeout(later);
+      moved.dispose();
+      resized.dispose();
+      switched.dispose();
+      editor.updateOptions({ padding: normal });
+    };
+  }, [typewriter, monaco, editorReady, editorFontSize]);
+
   // Monaco will lay a line out right-to-left — dir="rtl" on the line, aligned
   // to the right edge, caret and selection following it — but only for lines a
   // decoration marks that way, and nothing works out which lines those are.
@@ -1462,6 +1531,10 @@ export default function App() {
   // come straight back as "the user typed something", marking a file dirty that
   // had only this moment been brought level with the disk.
   const reconcilingRef = useRef(false);
+  // True while the editor's text is being replaced as a whole behind its back
+  // (the wrapper's controlled value, then the guard putting the caret back), so
+  // the caret moves that come with it are known not to be the writer's own.
+  const replacingRef = useRef(false);
   // Counts edits made in the editor. A tab carrying anything but the newest
   // number holds text the buffer has already moved past.
   const editorVersionRef = useRef(0);
@@ -1771,6 +1844,7 @@ export default function App() {
         if (typeof saved.linuxHideTitleBar === 'boolean') setHideTitleBar(saved.linuxHideTitleBar);
         if (['auto', 'on', 'off'].includes(saved.linuxGpuDrawing)) setGpuDrawing(saved.linuxGpuDrawing);
         if (['show', 'hover', 'hide'].includes(saved.tabCloseButton)) setTabCloseButton(saved.tabCloseButton);
+        if (typeof saved.typewriter === 'boolean') setTypewriter(saved.typewriter);
         if (saved.panels && typeof saved.panels === 'object') setPanels(p => ({ ...p, ...saved.panels }));
         // Sizes are clamped on the way back in as well as while dragging: a file
         // written by a bigger screen shouldn't be able to push the preview off
@@ -1828,10 +1902,11 @@ export default function App() {
           linuxHideTitleBar: hideTitleBar,
           linuxGpuDrawing: gpuDrawing,
           tabCloseButton,
+          typewriter,
         }),
       }).catch(() => {});
     }, 400);
-  }, [settingsLoaded, prefsRevision, editorFontSize, editorTextDir, theme, compileDelay, historyInterval, panels, sidebarWidth, editorWidth, treeHeight, problemsHeight, hiddenToolbarTools, hideTitleBar, gpuDrawing, tabCloseButton]);
+  }, [settingsLoaded, prefsRevision, editorFontSize, editorTextDir, theme, compileDelay, historyInterval, panels, sidebarWidth, editorWidth, treeHeight, problemsHeight, hiddenToolbarTools, hideTitleBar, gpuDrawing, tabCloseButton, typewriter]);
 
   // Interpreter choices are made in two different dialogs and land in
   // localStorage rather than in this component's state, so nothing above would
@@ -4782,6 +4857,85 @@ export default function App() {
   // reads a line differently from the person who wrote it. Cycles through the
   // three states rather than toggling two, so there is always a way back to
   // letting the line decide for itself.
+  // A flip belongs to the line, not to a character in it, so the range must
+  // not stretch as the line is typed into.
+  const showFlips = (rtlLines: number[], ltrLines: number[]) => {
+    const editor = editorRef.current;
+    if (!editor || !monaco) return;
+    if (!flipRtlRef.current) flipRtlRef.current = editor.createDecorationsCollection([]);
+    if (!flipLtrRef.current) flipLtrRef.current = editor.createDecorationsCollection([]);
+    const asDecorations = (numbers: number[], side: string) => numbers.map(n => ({
+      range: new monaco.Range(n, 1, n, 1),
+      options: {
+        description: `flip-${side}`,
+        stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+      },
+    }));
+    flipRtlRef.current.set(asDecorations(rtlLines, 'rtl'));
+    flipLtrRef.current.set(asDecorations(ltrLines, 'ltr'));
+  };
+  // Flips are kept per file and project in the session file, each with its
+  // line's text, so they survive a reload, a tab switch (Monaco drops an
+  // editor's decorations from a file it stops showing) and edits made elsewhere.
+  const flipPathOf = (model: any) => (model ? String(model.uri.path || '').replace(/^\/+/, '') : null);
+  const saveFlips = () => {
+    const model = editorRef.current?.getModel();
+    const path = flipPathOf(model);
+    if (!model || !path) return;
+    const list: LineFlip[] = [];
+    for (const [ref, side] of [[flipRtlRef, 'rtl'], [flipLtrRef, 'ltr']] as const) {
+      for (const r of (ref.current?.getRanges() || []) as any[]) {
+        list.push({ line: r.startLineNumber, side, text: model.getLineContent(r.startLineNumber) });
+      }
+    }
+    list.sort((a, b) => a.line - b.line);
+    if (setFlips(projectViews(), viewKey(), path, list)) scheduleSaveSession();
+  };
+  const restoreFlips = () => {
+    const model = editorRef.current?.getModel();
+    const path = flipPathOf(model);
+    const saved = path ? flipsFor(projectViews(), viewKey(), path) : undefined;
+    const placed = model && saved?.length
+      ? placeFlips(saved, model.getLineCount(), (n: number) => model.getLineContent(n)) : [];
+    showFlips(placed.filter(f => f.side === 'rtl').map(f => f.line), placed.filter(f => f.side === 'ltr').map(f => f.line));
+    applyDirectionRef.current?.();
+  };
+  const flipMemoryRef = useRef({ saveFlips, restoreFlips });
+  flipMemoryRef.current = { saveFlips, restoreFlips };
+
+  // Find, matching a word whether or not it carries vowel marks (Arabic
+  // harakat, Hebrew niqqud) or accents. Monaco's Find cannot ignore them, but
+  // it takes a regular expression, so the word goes in as one that allows a mark
+  // after every letter. The word comes from the selection or from what is in the
+  // Find box; choosing this again on the pattern it put there reuses the word.
+  const marklessFindRef = useRef<{ word: string; pattern: string } | null>(null);
+  const findIgnoringMarks = () => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const finder = editor?.getContribution('editor.contrib.findController') as any;
+    if (!editor || !model || !finder) return;
+    const state = finder.getState();
+    const selection = editor.getSelection();
+    const selected = selection && !selection.isEmpty() && selection.startLineNumber === selection.endLineNumber
+      ? model.getValueInRange(selection) : '';
+    const last = marklessFindRef.current;
+    const typed = state.isRegex && last && state.searchString === last.pattern ? last.word
+      : state.isRegex ? '' : state.searchString;
+    const word = (selected || typed || '').trim();
+    finder.start({
+      forceRevealReplace: false, seedSearchStringFromSelection: 'none', seedSearchStringFromNonEmptySelection: false,
+      seedSearchStringFromGlobalClipboard: false, shouldFocus: 1, shouldAnimate: true, updateSearchScope: false, loop: true,
+    });
+    if (!word) {
+      notify('Type the word in Find, then choose Find Ignoring Vowel Marks again', 'info');
+      return;
+    }
+    const pattern = markInsensitivePattern(word);
+    marklessFindRef.current = { word, pattern };
+    state.change({ searchString: pattern, isRegex: true, wholeWord: false }, false);
+    notify(hasMarks(word) ? `Finding “${word}” with or without its marks` : `Finding “${word}”, marked or not`, 'info');
+  };
+
   const flipLineDirection = () => {
     const editor = editorRef.current;
     const model = editor?.getModel();
@@ -4802,17 +4956,8 @@ export default function App() {
     if (next === 'rtl') rtlLines.push(line);
     if (next === 'ltr') ltrLines.push(line);
 
-    // A flip belongs to the line, not to a character in it, so the range must
-    // not stretch as the line is typed into.
-    const asDecorations = (numbers: number[], side: string) => numbers.map(n => ({
-      range: new monaco.Range(n, 1, n, 1),
-      options: {
-        description: `flip-${side}`,
-        stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
-      },
-    }));
-    flipRtlRef.current.set(asDecorations(rtlLines, 'rtl'));
-    flipLtrRef.current.set(asDecorations(ltrLines, 'ltr'));
+    showFlips(rtlLines, ltrLines);
+    saveFlips();
     applyDirectionRef.current();
 
     notify(next === 'rtl' ? `Line ${line} forced right-to-left`
@@ -6505,7 +6650,7 @@ ${byline ? `
                 <input autoFocus value={renameValue} onChange={e => setRenameValue(e.target.value)} onBlur={() => setRenamingPath(null)} onKeyDown={e => { if (e.key === 'Enter') commitRename(node, renameValue); if (e.key === 'Escape') setRenamingPath(null); e.stopPropagation(); }} onClick={e => e.stopPropagation()} className="tree-name-input" style={{ flex: 1, background: 'var(--bg-color)', color: 'var(--text-color)', border: '1px solid var(--accent)', padding: '2px 4px', fontSize: 'inherit', outline: 'none' }} />
               ) : (
                 <>
-                  <span className="tree-name">{node.name}</span>
+                  <span className="tree-name"><bdi>{node.name}</bdi></span>
                   {getGitStatusForPath(node.path, true) && <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)', marginLeft: 'auto', marginRight: '6px' }} />}
                   <button className="tree-del" title="Move folder to the Trash" aria-label="Move folder to the Trash" onClick={(e) => deleteEntry(e, node.path)}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
                 </>
@@ -6531,7 +6676,7 @@ ${byline ? `
                 <input autoFocus value={renameValue} onChange={e => setRenameValue(e.target.value)} onBlur={() => setRenamingPath(null)} onKeyDown={e => { if (e.key === 'Enter') commitRename(node, renameValue); if (e.key === 'Escape') setRenamingPath(null); e.stopPropagation(); }} onClick={e => e.stopPropagation()} className="tree-name-input" style={{ flex: 1, background: 'var(--bg-color)', color: 'var(--text-color)', border: '1px solid var(--accent)', padding: '2px 4px', fontSize: 'inherit', outline: 'none', marginLeft: '5px' }} />
               ) : (
                 <>
-                  <span className="tree-name">{node.name}</span>
+                  <span className="tree-name"><bdi>{node.name}</bdi></span>
                   {node.path === currentMain && (
                     <span title="Main file — the preview compiles this" style={{ marginLeft: 'auto', marginRight: '4px', fontSize: '0.58rem', letterSpacing: '0.03em', fontWeight: 700, color: 'var(--accent)', border: '1px solid var(--accent)', borderRadius: '4px', padding: '0 4px', opacity: 0.85 }}>MAIN</span>
                   )}
@@ -7450,6 +7595,7 @@ ${byline ? `
     { category: 'Edit', title: 'Redo', run: () => editHistory('redo') },
     { category: 'Edit', title: 'Find...', run: () => editorRef.current?.getAction('actions.find')?.run() },
     { category: 'Edit', title: 'Find & Replace...', run: () => editorRef.current?.getAction('editor.action.startFindReplaceAction')?.run() },
+    { category: 'Edit', title: 'Find Ignoring Vowel Marks (Arabic, Hebrew, accents)', run: findIgnoringMarks },
     { category: 'Code', title: 'Go to Definition', run: () => editorRef.current?.getAction('editor.action.revealDefinition')?.run() },
     { category: 'Code', title: 'Find References', run: () => editorRef.current?.getAction('editor.action.goToReferences')?.run() },
     { category: 'Code', title: 'Rename Symbol', hint: 'F2', run: () => editorRef.current?.getAction('editor.action.rename')?.run() },
@@ -7509,6 +7655,7 @@ ${byline ? `
     { category: 'Edit', title: 'Insert Tagged Comment (TODO, NOTE, FIXME…)', hint: keys('⌘⇧T'), run: insertTaggedComment },
     { category: 'Edit', title: 'Snippets… (built-in, your own, import from VS Code)', run: () => { setSettingsTab('snippets'); setShowAppSettings(true); } },
     { category: 'View', title: 'Plain Text View (for Grammarly and other writing tools)', run: () => togglePlainText() },
+    { category: 'View', title: 'Typewriter Mode (keep the cursor line in the middle)', run: () => setTypewriter(on => !on) },
     ...(Object.keys(PANEL_LABELS) as PanelKey[]).map(key => ({
       category: 'View', title: `Show / Hide ${PANEL_LABELS[key]}`, run: () => togglePanel(key),
     })),
@@ -7681,6 +7828,8 @@ ${byline ? `
                   <div className="dropdown-divider"></div>
                   <div className="dropdown-item" onClick={() => { editorRef.current?.getAction('actions.find')?.run(); setActiveMenu(null); }}>Find...</div>
                   <div className="dropdown-item" onClick={() => { editorRef.current?.getAction('editor.action.startFindReplaceAction')?.run(); setActiveMenu(null); }}>Find &amp; Replace...</div>
+                  <div className="dropdown-item" onClick={() => { findIgnoringMarks(); setActiveMenu(null); }}
+                    title="Finds كتب in كَتَبَ and שלום in שָׁלוֹם: the selected word, or the one in Find, matched with or without vowel marks and accents">Find Ignoring Vowel Marks</div>
                   <div className="dropdown-divider"></div>
                   <div className="dropdown-header">Typst code</div>
                   <div className="dropdown-item" onClick={() => { editorRef.current?.getAction('editor.action.revealDefinition')?.run(); setActiveMenu(null); }}>Go to Definition</div>
@@ -7741,6 +7890,10 @@ ${byline ? `
                   <div className="dropdown-item" onClick={() => { togglePlainText(); setActiveMenu(null); }}
                     title="The open file as an ordinary text box, which Grammarly and other writing tools can read and correct">
                     <span className="dropdown-check">{plainText ? '✓' : ''}</span>Plain Text View (for Grammarly)
+                  </div>
+                  <div className="dropdown-item" onClick={() => { setTypewriter(on => !on); setActiveMenu(null); }}
+                    title="Keep the line you are writing in the middle of the editor; the text scrolls past it">
+                    <span className="dropdown-check">{typewriter ? '✓' : ''}</span>Typewriter Mode
                   </div>
                   <div className="dropdown-item" onClick={() => { setPanels(DEFAULT_PANELS); setSidebarOpen(true); setActiveMenu(null); }}>
                     <span className="dropdown-check"></span>Show Everything
@@ -8440,7 +8593,7 @@ ${byline ? `
                     <path d="M12 17v5" /><path d="M9 10.8V5h6v5.8l2.6 3.2a1 1 0 0 1-.8 1.6H7.2a1 1 0 0 1-.8-1.6z" /><path d="M8 5h8" />
                   </svg>
                 )}
-                {tab.pinned ? tab.path.split('/').pop() : tab.path} {tab.isDirty && '*'}
+                <bdi>{tab.pinned ? tab.path.split('/').pop() : tab.path}</bdi> {tab.isDirty && '*'}
                 {!tab.pinned && <button className="tab-close" title="Close (middle-click also closes)" onClick={(e) => closeTab(e, tab.path)}>×</button>}
               </div>
             ))}
@@ -8615,6 +8768,23 @@ ${byline ? `
                         changed: scheduleSaveSession,
                       });
                       e.onDidDispose(() => foldMemory.dispose());
+                      // Hand-flipped line directions, likewise.
+                      {
+                        let flipTimer: ReturnType<typeof setTimeout> | null = null;
+                        const restore = () => {
+                          if (flipTimer) { clearTimeout(flipTimer); flipTimer = null; }
+                          flipMemoryRef.current.restoreFlips();
+                        };
+                        e.onDidChangeModel(restore);
+                        e.onDidChangeModelContent(() => {
+                          if (!flipRtlRef.current?.length && !flipLtrRef.current?.length) return;
+                          const model = e.getModel();
+                          if (flipTimer) clearTimeout(flipTimer);
+                          flipTimer = setTimeout(() => { flipTimer = null; if (e.getModel() === model) flipMemoryRef.current.saveFlips(); }, 300);
+                        });
+                        e.onDidDispose(() => { if (flipTimer) clearTimeout(flipTimer); });
+                        restore();
+                      }
                       e.onDidChangeModel(() => setModelTick(n => n + 1));
                       // Issue #56: colour // TODO: and the other tags.
                       const tagged = attachTaggedCommentDecorations(e, monacoInstance);
@@ -8659,6 +8829,10 @@ ${byline ? `
                           && ev.changes[0].rangeOffset === 0
                           && ev.changes[0].rangeLength >= wasLength;
                         if (!replacedAll || !caret) return;
+                        // Every caret move of this edit, the wrapper's and the
+                        // one just below, is dispatched before this task ends.
+                        replacingRef.current = true;
+                        queueMicrotask(() => { replacingRef.current = false; });
                         const line = Math.min(caret.lineNumber, model.getLineCount());
                         e.setPosition({ lineNumber: line, column: Math.min(caret.column, model.getLineMaxColumn(line)) });
                       });
@@ -8695,8 +8869,40 @@ ${byline ? `
                         forwardSyncRef.current();
                       });
                       monacoInstance.editor.setTheme(theme);
-                      e.updateOptions({ hover: { enabled: true, delay: 300 } });
+                      e.updateOptions({ hover: { enabled: 'on', delay: 300 } });
                       e.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyY, () => e.trigger('keyboard', 'redo', null));
+                      // Monaco swaps plain ← and → on a right-to-left line, so the
+                      // caret moves the way the arrow points, but not the word-wise
+                      // moves (⌥ on a Mac, Ctrl elsewhere) or the Mac's ⌘← and ⌘→,
+                      // which on a Hebrew line went the opposite way to the arrow.
+                      // On such a line each is sent to its mirror image; Home and End
+                      // mean the start and end of the line, and are left alone.
+                      {
+                        const rtlHere = () => {
+                          const at = e.getPosition();
+                          const model = e.getModel();
+                          if (!at || !model) return false;
+                          return model.getLineDecorations(at.lineNumber)
+                            .some((d: any) => d.options?.textDirection === monacoInstance.editor.TextDirection.RTL);
+                        };
+                        const { KeyMod, KeyCode } = monacoInstance;
+                        const word = IS_MAC ? KeyMod.Alt : KeyMod.CtrlCmd;
+                        const moves: [number, string, string][] = [
+                          [word | KeyCode.LeftArrow, 'cursorWordLeft', 'cursorWordEndRight'],
+                          [word | KeyCode.RightArrow, 'cursorWordEndRight', 'cursorWordLeft'],
+                          [word | KeyMod.Shift | KeyCode.LeftArrow, 'cursorWordLeftSelect', 'cursorWordEndRightSelect'],
+                          [word | KeyMod.Shift | KeyCode.RightArrow, 'cursorWordEndRightSelect', 'cursorWordLeftSelect'],
+                        ];
+                        if (IS_MAC) moves.push(
+                          [KeyMod.CtrlCmd | KeyCode.LeftArrow, 'cursorHome', 'cursorEnd'],
+                          [KeyMod.CtrlCmd | KeyCode.RightArrow, 'cursorEnd', 'cursorHome'],
+                          [KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.LeftArrow, 'cursorHomeSelect', 'cursorEndSelect'],
+                          [KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.RightArrow, 'cursorEndSelect', 'cursorHomeSelect'],
+                        );
+                        for (const [keys, usual, mirrored] of moves) {
+                          e.addCommand(keys, () => e.trigger('keyboard', rtlHere() ? mirrored : usual, null), '!suggestWidgetVisible');
+                        }
+                      }
                       // Forward sync: reveal the cursor's line in the PDF preview.
                       e.addAction({
                         id: 'hilbert.syncToPdf',
@@ -9007,7 +9213,8 @@ ${byline ? `
         historyInterval={historyInterval} onHistoryInterval={setHistoryInterval}
         hideTitleBar={hideTitleBar} onHideTitleBar={setHideTitleBar}
         gpuDrawing={gpuDrawing} onGpuDrawing={setGpuDrawing}
-        tabCloseButton={tabCloseButton} onTabCloseButton={setTabCloseButton} /></Suspense>}
+        tabCloseButton={tabCloseButton} onTabCloseButton={setTabCloseButton}
+        typewriter={typewriter} onTypewriter={setTypewriter} /></Suspense>}
       {showLabelGraph && <Suspense fallback={null}><LabelGraph
         mainFile={currentMain}
         onClose={() => setShowLabelGraph(false)}
